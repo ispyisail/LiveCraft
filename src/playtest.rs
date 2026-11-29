@@ -750,6 +750,110 @@ fn stopped_recording(dir: &str) -> Result<String, String> {
     Ok(format!("arrêt d'un enregistrement aux images en retard, image et son jusqu'à {:.3} s", pad.sound_end))
 }
 
+/// Where a file's picture and its sound start, in seconds, from ffprobe.
+fn start_times(path: &str) -> Result<(f64, f64), String> {
+    let out = ffprobe()
+        .args(["-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let (mut picture, mut sound) = (None, None);
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let (kind, at) = line.trim().split_once(',').unwrap_or_default();
+        match (kind, at.parse::<f64>()) {
+            ("video", Ok(at)) => picture = picture.or(Some(at)),
+            ("audio", Ok(at)) => sound = sound.or(Some(at)),
+            _ => {}
+        }
+    }
+    picture.zip(sound).ok_or_else(|| format!("{path} : début de l'image ou du son introuvable"))
+}
+
+fn ffprobe() -> Command {
+    Command::new(crate::ffmpeg::program("ffprobe"))
+}
+
+/// Records a moment with `codec` into `path` and says by how much its
+/// picture starts after its sound, in seconds. `None` when this machine
+/// cannot start the encoder.
+fn start_gap(path: &str, codec: &str) -> Result<Option<f64>, String> {
+    let (w, h, fps) = (320, 180, 25);
+    let target = Target::File { path: path.into(), split_minutes: 0 };
+    let spec = Spec {
+        label: "Début".into(),
+        target,
+        codec: codec.into(),
+        w,
+        h,
+        fps,
+        kbps: 2000,
+        audio_kbps: 128,
+        audio: AudioPick::MASTER,
+    };
+    let encoder = Encoder::start(spec)?;
+    let block = vec![0i16; 2 * 48_000 / fps as usize];
+    let frame_ns = clock::NS / fps as u64;
+    let begin = clock::now();
+    let (mut n, mut recorded) = (0u64, None);
+    // Fed as the loops feed it, until two seconds after its first picture.
+    while recorded.is_none_or(|end| Instant::now() < end) {
+        let at = begin + n * frame_ns;
+        sleep(clock::instant(at).saturating_duration_since(Instant::now()));
+        encoder.push_audio(block.clone(), at);
+        encoder.push_video(numbered(n as u32, w, h), at);
+        n += 1;
+        if recorded.is_none() && encoder.pictures().lock().unwrap().first().is_some() {
+            recorded = Some(Instant::now() + Duration::from_secs(2));
+        }
+        if encoder.failure().is_some() || n > 20 * fps as u64 {
+            break;
+        }
+    }
+    let failure = encoder.failure();
+    let closed = encoder.finish(Duration::from_secs(10));
+    // A hardware encoder is listed by ffmpeg whether or not this machine has
+    // the hardware: it fails as it opens, after taking the first picture.
+    if failure.is_some() && crate::ffmpeg::capabilities().hardware().iter().any(|c| c == codec) {
+        return Ok(None);
+    }
+    if let Some(why) = failure {
+        return Err(format!("{path} : {why}"));
+    }
+    if !closed {
+        return Err(format!("{path} se ferme mal"));
+    }
+    let (picture, sound) = start_times(path)?;
+    // Sound before 0 is the encoder's priming, which players drop: MKV
+    // starts AAC at -23 ms and still plays it with the picture.
+    Ok(Some(picture - sound.max(0.0)))
+}
+
+/// Picture and sound of a recording start together, whatever its encoder and
+/// container. Pictures reordered by an encoder (B-frames) start after their
+/// sound in a fragmented MP4 or MOV, which has no edit list to say so, and
+/// players then showed the picture up to 0.12 s after its sound.
+fn even_start(dir: &str) -> Result<String, String> {
+    let mut files = vec![("libx264", "mp4"), ("libx264", "mov"), ("libx264", "mkv")];
+    let reordering = ["libx265", "h264_nvenc", "hevc_nvenc", "h264_qsv", "hevc_qsv", "h264_amf", "hevc_amf"];
+    let listed = &crate::ffmpeg::capabilities().encoders;
+    files.extend(reordering.into_iter().filter(|c| listed.iter().any(|e| e == c)).map(|c| (c, "mp4")));
+    let (mut said, mut apart) = (Vec::new(), Vec::new());
+    for (codec, ext) in files {
+        let path = format!("{dir}/debut-{codec}.{ext}");
+        let Some(gap) = start_gap(&path, codec)? else {
+            said.push(format!("{codec} absent"));
+            continue;
+        };
+        let line = format!("{codec} {ext} {:+.0} ms", gap * 1000.0);
+        // Within half a picture: the sound's own first frame is shorter.
+        if gap.abs() > 0.02 { apart.push(line) } else { said.push(line) }
+    }
+    if !apart.is_empty() {
+        return Err(format!("image décalée du son au début : {}", apart.join(", ")));
+    }
+    Ok(format!("début image et son ensemble ({})", said.join(", ")))
+}
+
 pub fn check(dir: &str) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let long = clip(dir, "long", 4)?;
@@ -786,17 +890,34 @@ pub fn check(dir: &str) -> Result<String, String> {
         desk.virtual_set(dir)?;
         desk.web_pages()?;
         replay_marks(dir)?;
-        Ok((dvd, stopped_recording(dir)?))
+        let start = even_start(dir)?;
+        Ok((dvd, start, stopped_recording(dir)?))
     })();
     desk.engine.shutdown();
-    steps.map(|(dvd, stop)| {
+    steps.map(|(dvd, start, stop)| {
         let card = if crate::decode::CARD.is_some() {
             "carte graphique et repli logiciel"
         } else {
             "carte graphique ignorée (Windows seulement)"
         };
         format!(
-            "marques, reprise, boucle, liste, son, {dvd}, compte à rebours, incrustation, {card}, plateau virtuel, pages web, ralenti malgré les pertes, {stop}"
+            "marques, reprise, boucle, liste, son, {dvd}, compte à rebours, incrustation, {card}, plateau virtuel, pages web, ralenti malgré les pertes, {start}, {stop}"
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// `cargo test even_start -- --ignored --nocapture`: the start of each
+    /// recording, without the rest of `--selftest`.
+    #[test]
+    #[ignore = "measure: needs FFmpeg"]
+    fn even_start() {
+        let dir = std::env::temp_dir().join(format!("livecraft-debut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let said = super::even_start(&dir.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("{said:?}");
+        said.unwrap();
+    }
 }

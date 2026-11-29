@@ -261,6 +261,12 @@ pub fn audio_maps(tracks: usize) -> Vec<String> {
 fn add_file_target(cmd: &mut Command, path: &str, split_minutes: u32, editing: bool) {
     let (stem, ext) = path.rsplit_once('.').unwrap_or((path, "mp4"));
     let fragmented = matches!(ext, "mp4" | "mov");
+    // Pictures reordered by the encoder (B-frames) start after their sound,
+    // and a fragmented file has no edit list to say so: players showed the
+    // picture 80 to 120 ms late. Editing profiles never reorder.
+    if fragmented && !editing {
+        cmd.args(["-bf", "0"]);
+    }
     if split_minutes > 0 {
         let seconds = (split_minutes * 60).to_string();
         cmd.args(["-f", "segment", "-segment_time", &seconds, "-reset_timestamps", "1"]);
@@ -746,6 +752,23 @@ mod tests {
     fn streaming_codecs_keep_their_arguments() {
         let a = arguments("libx264", "out.mp4", 0);
         assert!(has(&a, ["-c:a", "aac"]) && has(&a, ["-pix_fmt", "yuv420p"]), "{a:?}");
+    }
+
+    #[test]
+    fn fragmented_files_do_not_reorder_pictures() {
+        for (codec, path, split) in [
+            ("libx264", "out.mp4", 0),
+            ("h264_nvenc", "out.mov", 0),
+            ("libx264", "dir/out.mp4", 10),
+            ("hevc_nvenc", "dir/out.mov", 10),
+        ] {
+            let a = arguments(codec, path, split);
+            assert!(has(&a, ["-bf", "0"]), "{codec} {path} {split}: {a:?}");
+        }
+        for (codec, path) in [("libx264", "out.mkv"), ("prores_ks", "out.mov"), ("dnxhd", "out.mxf")] {
+            let a = arguments(codec, path, 0);
+            assert!(!a.iter().any(|x| x == "-bf"), "{codec} {path}: {a:?}");
+        }
     }
 
     #[test]
