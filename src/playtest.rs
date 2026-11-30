@@ -800,3 +800,176 @@ pub fn check(dir: &str) -> Result<String, String> {
         )
     })
 }
+
+/// How far apart a live network input's picture and sound come out, measured
+/// as the sound loop keeps it: the ring pulled in real time through a `Drift`,
+/// a block at a time. `cargo test network_av_offset -- --ignored --nocapture`.
+#[cfg(test)]
+mod timing {
+    use super::*;
+    use crate::audio::{FRAMES, fill};
+    use crate::clock::Drift;
+
+    /// A live SRT stream whose picture goes white and whose sound beeps at
+    /// the same moment, for 0.2 s every 2 s.
+    fn srt_flash_sender(port: u16) -> Result<Child, String> {
+        let rate = seconds("LIVECRAFT_SENDER_FPS", 30);
+        let picture = format!(
+            "color=c=black:s=640x360:r={rate},drawbox=x=0:y=0:w=640:h=360:c=white:t=fill:enable='lt(mod(t,2),0.2)'"
+        );
+        let sound = "aevalsrc='sin(2*PI*1000*t)*0.5*lt(mod(t,2),0.2)':s=48000:c=stereo";
+        ffmpeg()
+            .args(["-re", "-f", "lavfi", "-i", &picture])
+            .args(["-re", "-f", "lavfi", "-i", sound])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "15"])
+            .args(["-c:a", "aac", "-f", "mpegts"])
+            .arg(format!("srt://127.0.0.1:{port}?mode=listener"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())
+    }
+
+    /// What one run saw. Only printed: the fields are read through `Debug`.
+    #[allow(dead_code)]
+    #[derive(Debug)]
+    pub struct Measured {
+        pub buffer_ms: u32,
+        /// Beep heard minus flash seen in ms: mean, least, most, pairs.
+        /// Negative: the sound leads the picture.
+        pub offset_ms: Option<(f64, f64, f64, usize)>,
+        /// Beeps with no flash within a second, not counted above.
+        pub rejected: usize,
+        /// Pictures a second, over the whole measure.
+        pub pictures_per_s: f64,
+        /// Time between flashes in s: mean, least, most (2.0 when pictures
+        /// keep pace with the sender, with no lag growing).
+        pub flash_gap_s: Option<(f64, f64, f64)>,
+        /// Time between published pictures in ms: mean, least, most.
+        pub picture_gap_ms: Option<(f64, f64, f64)>,
+    }
+
+    /// Runs one input for `warm` then `seconds`, the ring pulled every 20 ms
+    /// through `Drift::default()`, as every live input's sound was.
+    pub fn measure(buffer_ms: u32, warm: u64, seconds: u64) -> Result<Measured, String> {
+        let port = free_udp_port()?;
+        let sender = srt_flash_sender(port)?;
+        sleep(Duration::from_secs(1));
+        let url = format!("srt://127.0.0.1:{port}");
+        let input = Input::new(1, "Réseau", Kind::Network { url, buffer_ms });
+        let rt = sources::start(&input, 320, 180, 25, false);
+        let ring = rt.audio.clone().ok_or("entrée réseau sans son")?;
+        let mut drift = Drift::default();
+        let (mut raw, mut out) = (vec![0f32; 2 * FRAMES + 2], vec![0f32; 2 * FRAMES]);
+        let begin = Instant::now();
+        let tick = Duration::from_millis(20);
+        let (mut next, mut blocks) = (begin, 0u64);
+        let (mut seq, mut bright, mut loud) = (0, false, false);
+        let (mut flashes, mut beeps) = (Vec::<f64>::new(), Vec::<f64>::new());
+        let mut first_sound = None::<u64>;
+        let mut pic_times = Vec::<f64>::new();
+        let (mut pictures, mut first_picture) = (0u64, None::<f64>);
+        let hard_end = begin + Duration::from_secs(30 + warm + seconds);
+        while Instant::now() < hard_end {
+            let now = Instant::now();
+            let at = (now - begin).as_secs_f64();
+            // Pictures are seen as soon as they are published.
+            if rt.seq() != seq {
+                seq = rt.seq();
+                if let Some(f) = rt.latest() {
+                    let white = f.data[((f.h / 2) * f.w + f.w / 2) * 4] > 128;
+                    if white && !bright {
+                        flashes.push(at);
+                    }
+                    bright = white;
+                    if first_sound.is_some() {
+                        pictures += 1;
+                        pic_times.push(at);
+                        first_picture.get_or_insert(at);
+                    }
+                }
+            }
+            if now >= next {
+                next += tick;
+                blocks += 1;
+                let queued = ring.queued();
+                if queued > 0 && first_sound.is_none() {
+                    first_sound = Some(blocks);
+                }
+                let take = drift.take(queued, FRAMES, false);
+                fill(&ring, &take, &mut raw, &mut out);
+                let loud_now = out.iter().any(|v| v.abs() > 0.1);
+                if loud_now && !loud {
+                    beeps.push(at);
+                }
+                loud = loud_now;
+                let since = first_sound.map_or(0, |b| blocks - b);
+                if since >= 50 * (warm + seconds) && first_sound.is_some() {
+                    break;
+                }
+            }
+            sleep(Duration::from_millis(2));
+        }
+        let end = begin.elapsed().as_secs_f64();
+        rt.shutdown();
+        stop(sender);
+        let first = first_sound.ok_or("entrée réseau : aucun son")?;
+        let measured_from = first as f64 * 0.02 + warm as f64;
+        // Each beep goes with the flash nearest to it, within a second.
+        let (mut offsets, mut rejected) = (Vec::new(), 0);
+        for b in beeps.iter().filter(|b| **b > measured_from) {
+            match flashes.iter().min_by(|x, y| (*x - b).abs().total_cmp(&(*y - b).abs())) {
+                Some(f) if (b - f).abs() < 1.0 => offsets.push((b - f) * 1000.0),
+                _ => rejected += 1,
+            }
+        }
+        let stats = |v: &[f64]| {
+            let mean = v.iter().sum::<f64>() / v.len() as f64;
+            (mean, v.iter().copied().fold(f64::MAX, f64::min), v.iter().copied().fold(f64::MIN, f64::max))
+        };
+        let offset_ms = (!offsets.is_empty()).then(|| {
+            let (mean, least, most) = stats(&offsets);
+            (mean, least, most, offsets.len())
+        });
+        let late: Vec<f64> = flashes.iter().copied().filter(|f| *f > measured_from).collect();
+        let gaps: Vec<f64> = late.windows(2).map(|w| w[1] - w[0]).collect();
+        let flash_gap_s = (!gaps.is_empty()).then(|| stats(&gaps));
+        let span = end - first_picture.unwrap_or(end);
+        let pic_gaps: Vec<f64> = pic_times.windows(2).map(|w| (w[1] - w[0]) * 1000.0).collect();
+        let picture_gap_ms = (!pic_gaps.is_empty()).then(|| stats(&pic_gaps));
+        Ok(Measured {
+            buffer_ms,
+            offset_ms,
+            rejected,
+            pictures_per_s: pictures as f64 / span.max(1.0),
+            flash_gap_s,
+            picture_gap_ms,
+        })
+    }
+
+    fn seconds(name: &str, default: u64) -> u64 {
+        std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    }
+
+    /// `cargo test network_av_offset -- --ignored --nocapture`: a live SRT
+    /// input with no buffer and a 1 s one. The beep and the flash start
+    /// together at the sender; `LIVECRAFT_TIMING_WARM` and
+    /// `LIVECRAFT_TIMING_SECONDS` set the warm-up and the measure.
+    #[test]
+    #[ignore = "measure: needs FFmpeg, runs for a minute or two"]
+    fn network_av_offset() {
+        let (warm, run) = (seconds("LIVECRAFT_TIMING_WARM", 6), seconds("LIVECRAFT_TIMING_SECONDS", 30));
+        let mut failed = Vec::new();
+        for buffer_ms in [0, 1000] {
+            match measure(buffer_ms, warm, run) {
+                Ok(m) => println!("{m:?}"),
+                Err(e) => {
+                    println!("buffer {buffer_ms}: {e}");
+                    failed.push(e);
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+}

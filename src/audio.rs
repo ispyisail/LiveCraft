@@ -600,7 +600,7 @@ fn balance(b: f32) -> (f32, f32) {
 
 /// Makes one block of an input's sound in `out` as `take` says: old sound
 /// thrown away, silence first if any, then the frames taken spread over the rest.
-fn fill(ring: &Ring, take: &Take, raw: &mut [f32], out: &mut [f32]) {
+pub(crate) fn fill(ring: &Ring, take: &Take, raw: &mut [f32], out: &mut [f32]) {
     ring.discard(take.discard);
     let (quiet, rest) = out.split_at_mut(take.silence * 2);
     quiet.fill(0.0);
