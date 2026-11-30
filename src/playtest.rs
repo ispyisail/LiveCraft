@@ -807,7 +807,7 @@ pub fn check(dir: &str) -> Result<String, String> {
 #[cfg(test)]
 mod timing {
     use super::*;
-    use crate::audio::{FRAMES, fill};
+    use crate::audio::{FRAMES, fill, timed_take};
     use crate::clock::Drift;
 
     /// A live SRT stream whose picture goes white and whose sound beeps at
@@ -848,10 +848,17 @@ mod timing {
         pub flash_gap_s: Option<(f64, f64, f64)>,
         /// Time between published pictures in ms: mean, least, most.
         pub picture_gap_ms: Option<(f64, f64, f64)>,
+        /// The most latency the input asked for, and pictures it queued at most.
+        pub latency_s: f64,
+        pub queued_pictures: usize,
+        /// Blocks that cut sound, and that played none, after the warm-up.
+        pub cuts: usize,
+        pub silences: usize,
     }
 
     /// Runs one input for `warm` then `seconds`, the ring pulled every 20 ms
-    /// through `Drift::default()`, as every live input's sound was.
+    /// through the path the sound loop takes for the input (`timed_take` for a live
+    /// network input).
     pub fn measure(buffer_ms: u32, warm: u64, seconds: u64) -> Result<Measured, String> {
         let port = free_udp_port()?;
         let sender = srt_flash_sender(port)?;
@@ -868,6 +875,8 @@ mod timing {
         let (mut seq, mut bright, mut loud) = (0, false, false);
         let (mut flashes, mut beeps) = (Vec::<f64>::new(), Vec::<f64>::new());
         let mut first_sound = None::<u64>;
+        let (mut cut_at, mut quiet_at) = (Vec::<f64>::new(), Vec::<f64>::new());
+        let (mut latency, mut queue) = (0f64, 0usize);
         let mut pic_times = Vec::<f64>::new();
         let (mut pictures, mut first_picture) = (0u64, None::<f64>);
         let hard_end = begin + Duration::from_secs(30 + warm + seconds);
@@ -897,7 +906,23 @@ mod timing {
                 if queued > 0 && first_sound.is_none() {
                     first_sound = Some(blocks);
                 }
-                let take = drift.take(queued, FRAMES, false);
+                let take = match &rt.playout {
+                    Some(po) => timed_take(po, &ring, &mut drift),
+                    None => drift.take(queued, FRAMES, false),
+                };
+                if take.discard > 0 {
+                    cut_at.push(at);
+                }
+                if take.silence > 0 || take.frames == 0 {
+                    quiet_at.push(at);
+                }
+                if let Some(po) = &rt.playout {
+                    let po = po.lock().unwrap();
+                    (latency, queue) = (latency.max(po.latency()), queue.max(po.queued()));
+                    if blocks % 250 == 0 {
+                        println!("  t {at:.0} s: L {:.3} pictures queued {}", po.latency(), po.queued());
+                    }
+                }
                 fill(&ring, &take, &mut raw, &mut out);
                 let loud_now = out.iter().any(|v| v.abs() > 0.1);
                 if loud_now && !loud {
@@ -945,6 +970,10 @@ mod timing {
             pictures_per_s: pictures as f64 / span.max(1.0),
             flash_gap_s,
             picture_gap_ms,
+            latency_s: latency,
+            queued_pictures: queue,
+            cuts: cut_at.iter().filter(|a| **a > measured_from).count(),
+            silences: quiet_at.iter().filter(|a| **a > measured_from).count(),
         })
     }
 

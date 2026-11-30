@@ -499,6 +499,25 @@ impl Drift {
         self.hurried = true;
     }
 
+    /// For a network input played by stream time (`playout`): `behind` is how
+    /// many frames the next sound in its ring is behind the play position,
+    /// None before it has begun. What the ring holds beyond the block is not
+    /// the margin here, as lumps of sound arrive when they will; the margin is
+    /// the sound's distance from the position, and `take` keeps it at the same
+    /// target, its speed following the position's. Sound never plays ahead of
+    /// the position: it is held, as silence. Far behind it, as at the start,
+    /// it is skipped to it at once.
+    pub fn take_timed(&mut self, behind: Option<i64>, block: usize) -> Take {
+        match behind {
+            Some(b) if b > SPARE_CUT => {
+                self.restart_window(SPARE_TARGET);
+                Take { discard: b as usize, frames: block, silence: 0 }
+            }
+            Some(b) if b >= -SPARE_TARGET => self.take((b + SPARE_TARGET) as usize + block, block, false),
+            _ => Take { discard: 0, frames: 0, silence: block },
+        }
+    }
+
     /// `queued` is what the input's ring holds before taking a block of
     /// `block`. `held` says the source is waiting for room in it, as a sender
     /// streaming a recording faster than it plays does: that is sound still to

@@ -40,6 +40,9 @@ mod output;
 mod outputs;
 mod platform;
 mod playback;
+mod playout;
+#[cfg(test)]
+mod playout_tests;
 mod playtest;
 mod plugins;
 mod replay;
