@@ -780,3 +780,95 @@ fn the_card_makes_the_same_nv12_as_the_processor() {
     let worst = on_card.data.iter().zip(&reference.data).map(|(a, b)| (*a as i32 - *b as i32).abs()).max();
     assert!(worst.unwrap_or(0) <= 1, "largest difference {worst:?}");
 }
+
+/// An NV12 with every kind of value: smooth ramps, hard edges, and luma and
+/// chroma beyond what video allows (cut, not wrapped), at an odd count of
+/// chroma samples across so the last column has no neighbour.
+fn raw_nv12(w: usize, h: usize, matrix: nv12::Matrix) -> Nv12 {
+    let mut n = Nv12::new(w, h);
+    n.matrix = matrix;
+    let mut seed = 12345u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    for y in 0..h {
+        for x in 0..w {
+            n.data[y * w + x] = if x < w / 3 {
+                (x * 255 / w) as u8
+            } else if y % 7 < 3 {
+                next()
+            } else {
+                16 + (y * 3) as u8
+            };
+        }
+    }
+    for (i, v) in n.data[w * h..].iter_mut().enumerate() {
+        *v = if i % 11 < 6 { 128u8.wrapping_add((i % 97) as u8).wrapping_sub(48) } else { next() };
+    }
+    n
+}
+
+/// An input's NV12 is made into RGBA on the card with the processor's sums:
+/// both matrices, an odd number of chroma samples, values out of range.
+#[test]
+fn the_card_converts_an_inputs_nv12_as_the_processor_does() {
+    let Some(mut p) = card() else { return };
+    for (matrix, (w, h)) in
+        [(nv12::Matrix::Bt709, (96, 54)), (nv12::Matrix::Bt601, (50, 30)), (nv12::Matrix::Bt709, (6, 2))]
+    {
+        let n = Arc::new(raw_nv12(w, h, matrix));
+        let mut reference = Frame::new(w, h);
+        n.to_rgba(&mut reference);
+        let pic = p.source_nv12(n.clone(), &|| unreachable!("the card has its own way"));
+        // Drawn onto a canvas first, so it is made on the card and read back.
+        let c = p.canvas_from(&pic);
+        let back = p.start_readback(c);
+        let mut on_card = Frame::new(1, 1);
+        p.finish_readback(back, &mut on_card);
+        assert_eq!(p.failed(), None);
+        assert_eq!((on_card.w, on_card.h), (w, h));
+        let worst =
+            on_card.data.iter().zip(&reference.data).map(|(a, b)| (*a as i32 - *b as i32).abs()).max();
+        assert!(worst.unwrap_or(0) <= 1, "{matrix:?} {w}x{h}: largest difference {worst:?}");
+        assert!(on_card.data.chunks(4).all(|p| p[3] == 255), "NV12 is opaque");
+        // And without the trip to the card, the processor's own picture.
+        let lone = p.source_nv12(n.clone(), &|| unreachable!());
+        let direct = p.frame(&lone);
+        assert_eq!(direct.data, reference.data);
+    }
+}
+
+/// What a camera's NV12 does in the whole mixer: the card and the processor
+/// show the same picture, with a colour correction and a key on top, which
+/// work on the RGBA made from it.
+#[test]
+fn an_input_piping_nv12_looks_the_same_on_the_card_with_settings() {
+    let Some(painter) = card() else { return };
+    let (w, h) = (334, 190);
+    let mut d = desk(w, h);
+    // A position, a chroma key, a colour key, a luma key, a table: each
+    // works on the RGBA made from the input's NV12.
+    let nv12_inputs = [1u64, 10, 13, 14, 15, 17, 18];
+    for id in nv12_inputs {
+        d.rts[&id].publish_nv12(raw_nv12(
+            w,
+            h,
+            if id % 2 == 0 { nv12::Matrix::Bt709 } else { nv12::Matrix::Bt601 },
+        ));
+    }
+    let plan = d.state.plan(Instant::now(), Vec::new());
+    let c = Ctx { plan: &plan, rts: &d.rts };
+    let (mut cpu, mut gpu) = (Mixer::default(), on_card(painter));
+    for id in nv12_inputs {
+        let name = &plan.snap.inputs[&id].name;
+        let (a, b) = (cpu.picture(id, &c, 0).unwrap(), gpu.picture(id, &c, 0).unwrap());
+        assert_close(name, &a, &b);
+    }
+    // The scene layering them, and the small copy the input cards show.
+    let (a, b) = (cpu.picture(SCENE, &c, 0).unwrap(), gpu.picture(SCENE, &c, 0).unwrap());
+    assert_close("the scene", &a, &b);
+    let small = cpu.small_picture(1, &c, 0, (64, 36)).unwrap();
+    let from_rgba = d.rts[&1].latest().unwrap().thumbnail(64, 36);
+    assert_eq!(small.data, from_rgba.data, "a thumbnail of NV12 is the thumbnail of its RGBA");
+}

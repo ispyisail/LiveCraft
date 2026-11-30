@@ -4,6 +4,7 @@
 
 use crate::frame::Frame;
 use crate::model::{Input, Position};
+use crate::nv12::Nv12;
 use std::sync::Arc;
 
 pub trait Canvas {
@@ -59,6 +60,9 @@ pub trait Painter: Sized {
 
     /// Wraps a source's latest frame.
     fn source(&mut self, f: Arc<Frame>) -> Pic<Self>;
+    /// Wraps a decoder's NV12 picture. `rgba` makes it on the processor, for
+    /// a painter that has no better way.
+    fn source_nv12(&mut self, n: Arc<Nv12>, rgba: &dyn Fn() -> Arc<Frame>) -> Pic<Self>;
     /// A transparent canvas.
     fn canvas(&mut self, w: usize, h: usize) -> Self::Canvas;
     /// A canvas starting as a copy of `p`.
@@ -157,6 +161,10 @@ pub struct Cpu {
 
 impl Painter for Cpu {
     type Canvas = Frame;
+
+    fn source_nv12(&mut self, _: Arc<Nv12>, rgba: &dyn Fn() -> Arc<Frame>) -> Arc<Frame> {
+        rgba()
+    }
 
     fn source(&mut self, f: Arc<Frame>) -> Arc<Frame> {
         f

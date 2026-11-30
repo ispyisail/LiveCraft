@@ -11,7 +11,7 @@ use crate::model::*;
 use crate::nv12::{self, Nv12};
 use crate::output::Encoder;
 use crate::sets;
-use crate::sources::InputRt;
+use crate::sources::{InputPicture, InputRt};
 use crate::text;
 use crate::transitions;
 use std::collections::hash_map::DefaultHasher;
@@ -471,7 +471,11 @@ impl Mixer {
             Kind::Scene => None,
             Kind::Mix { output, .. } => output.and_then(|o| self.small_picture(o, c, depth + 1, size)),
             Kind::VirtualSet { .. } => self.small_set_picture(id, c, depth, size),
-            _ => c.rts.get(&id).and_then(|r| r.latest()).map(|f| Arc::new(f.thumbnail(w, h))),
+            _ => c.rts.get(&id).and_then(|r| r.latest_picture()).map(|p| match p {
+                InputPicture::Rgba(f) => Arc::new(f.thumbnail(w, h)),
+                // Only the pixels the card looks at are converted.
+                InputPicture::Nv12(n) => Arc::new(n.thumbnail(w, h)),
+            }),
         };
         if let (true, Some(src)) = (input.needs_processing(), &base) {
             let fill = input
@@ -520,7 +524,12 @@ impl<P: Painter> Pictures<P> {
             Kind::Scene => None,
             Kind::Mix { output, .. } => self.mix_picture(p, id, output, c, depth),
             Kind::VirtualSet { .. } => self.set_picture(p, id, c, depth),
-            _ => c.rts.get(&id).and_then(|r| r.latest()).map(|f| p.source(f)),
+            _ => c.rts.get(&id).and_then(|r| r.latest_picture().map(|pic| (r, pic))).map(
+                |(r, pic)| match pic {
+                    InputPicture::Rgba(f) => p.source(f),
+                    InputPicture::Nv12(n) => p.source_nv12(n.clone(), &|| r.rgba_of(&n)),
+                },
+            ),
         };
         if input.needs_processing()
             && let Some(src) = &base
