@@ -35,6 +35,7 @@ mod model;
 mod model_tests;
 mod ndi;
 mod netvideo;
+mod nv12;
 mod omt;
 mod output;
 mod outputs;

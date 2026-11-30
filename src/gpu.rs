@@ -7,6 +7,7 @@ use crate::canvas;
 use crate::frame::{Frame, ROWS};
 use crate::fx::{self, Placed, Turn};
 use crate::model::{EffectKind, Input, KeyMode, Position};
+use crate::nv12::Nv12;
 use rayon::prelude::*;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
@@ -59,10 +60,12 @@ enum Pass {
     Process,
     Lut,
     Mask,
+    Luma,
+    Chroma,
 }
 
 impl Pass {
-    const ALL: [Pass; 10] = [
+    const ALL: [Pass; 12] = [
         Pass::Blit,
         Pass::Fill,
         Pass::Mix,
@@ -73,6 +76,8 @@ impl Pass {
         Pass::Process,
         Pass::Lut,
         Pass::Mask,
+        Pass::Luma,
+        Pass::Chroma,
     ];
 
     fn entry(self) -> &'static str {
@@ -87,6 +92,8 @@ impl Pass {
             Pass::Process => "fs_process",
             Pass::Lut => "fs_lut",
             Pass::Mask => "fs_mask",
+            Pass::Luma => "fs_luma",
+            Pass::Chroma => "fs_chroma",
         }
     }
 
@@ -356,6 +363,9 @@ pub struct Readback {
     index: wgpu::SubmissionIndex,
     /// `WAITING`, `MAPPED` or `FAILED`, set by the card's callback.
     mapped: Arc<AtomicU8>,
+    /// With `start_readback_nv12`: the luma and the chroma plane, sent in the
+    /// same batch.
+    planes: Vec<Readback>,
 }
 
 const WAITING: u8 = 0;
@@ -714,6 +724,42 @@ impl Work {
 
     /// Copies a picture into a buffer the processor can read, and sends it.
     fn start_readback(&self, tex: &Tex) -> Readback {
+        self.start_readbacks(&[tex]).remove(0)
+    }
+
+    /// The program as NV12 planes on the card, to be read back with it: a
+    /// target a quarter as wide holds each row of luma, and each row of
+    /// chroma, which is half as many.
+    fn nv12_planes(&self, src: &Tex) -> [Rc<Tex>; 2] {
+        let (w, h) = (src.w / 4, src.h);
+        let luma = self.texture(w, h, FORMAT);
+        let chroma = self.texture(w, h / 2, FORMAT);
+        let none = Params::default();
+        self.draw(&luma, Pass::Luma, [0, 0, w, h], &none, [Some(src), None, None], None);
+        self.draw(&chroma, Pass::Chroma, [0, 0, w, h / 2], &none, [Some(src), None, None], None);
+        [luma, chroma]
+    }
+
+    /// Several pictures in one batch, each with its own buffer; the first is
+    /// returned with the rest as its `planes`.
+    fn start_readbacks(&self, texes: &[&Tex]) -> Vec<Readback> {
+        let staged: Vec<_> = texes.iter().map(|t| self.stage(t)).collect();
+        let index = self.flush();
+        staged
+            .into_iter()
+            .map(|(staging, w, h, stride)| {
+                let mapped = Arc::new(AtomicU8::new(WAITING));
+                let done = mapped.clone();
+                staging.buffer.map_async(wgpu::MapMode::Read, .., move |r| {
+                    done.store(if r.is_ok() { MAPPED } else { FAILED }, Ordering::Release)
+                });
+                Readback { staging, w, h, stride, index: index.clone(), mapped, planes: Vec::new() }
+            })
+            .collect()
+    }
+
+    /// A buffer for a picture, with the copy into it gathered for the next batch.
+    fn stage(&self, tex: &Tex) -> (Rc<Staging>, usize, usize, usize) {
         let (w, h) = (tex.w, tex.h);
         let stride = (w * 4).div_ceil(256) * 256;
         let size = (stride * h) as u64;
@@ -750,13 +796,7 @@ impl Work {
                 tex.extent(),
             );
         });
-        let index = self.flush();
-        let mapped = Arc::new(AtomicU8::new(WAITING));
-        let done = mapped.clone();
-        staging.buffer.map_async(wgpu::MapMode::Read, .., move |r| {
-            done.store(if r.is_ok() { MAPPED } else { FAILED }, Ordering::Release)
-        });
-        Readback { staging, w, h, stride, index, mapped }
+        (staging, w, h, stride)
     }
 
     /// Waits for a picture coming back and copies it into `out`. A card
@@ -767,24 +807,49 @@ impl Work {
         if (out.w, out.h) != (back.w, back.h) {
             *out = Frame::for_overwrite(back.w, back.h);
         }
-        let copied = self.dev.failure().is_none() && self.arrived(&back) && {
-            let row = back.w * 4;
-            let copied = back.staging.buffer.get_mapped_range(..).map(|view| {
-                out.data
-                    .par_chunks_mut(row)
-                    .zip(view.par_chunks(back.stride))
-                    .with_min_len(ROWS)
-                    .for_each(|(d, s)| d.copy_from_slice(&s[..row]));
-            });
-            back.staging.buffer.unmap();
-            copied.is_ok()
-        };
-        if copied {
-            back.staging.busy.set(false);
-        } else {
+        let copied = self.dev.failure().is_none() && self.copy_rows(&back, back.w * 4, &mut out.data);
+        if !copied {
             self.dev.give_up(|| t!("gpu.picture_lost").into());
             out.data.fill(0);
         }
+    }
+
+    /// `finish_readback` for a picture sent with its NV12 planes, which fill
+    /// `nv`. Either missing is the card lost.
+    fn finish_readback_nv12(&self, mut back: Readback, out: &mut Frame, nv: &mut Nv12) {
+        let planes = std::mem::take(&mut back.planes);
+        if (nv.w, nv.h) != (back.w, back.h) {
+            *nv = Nv12::new(back.w, back.h);
+        }
+        let (luma, chroma) = nv.data.split_at_mut(back.w * back.h);
+        let copied = self.dev.failure().is_none()
+            && planes.len() == 2
+            && self.copy_rows(&planes[0], back.w, luma)
+            && self.copy_rows(&planes[1], back.w, chroma);
+        self.finish_readback(back, out);
+        if !copied {
+            self.dev.give_up(|| t!("gpu.picture_lost").into());
+            nv.data.fill(0);
+        }
+    }
+
+    /// Waits for `back`, copies its first `row` bytes of each row into `dst`
+    /// and frees its buffer for the next picture.
+    fn copy_rows(&self, back: &Readback, row: usize, dst: &mut [u8]) -> bool {
+        if !self.arrived(back) {
+            return false;
+        }
+        let copied = back.staging.buffer.get_mapped_range(..).map(|view| {
+            dst.par_chunks_mut(row)
+                .zip(view.par_chunks(back.stride))
+                .with_min_len(ROWS)
+                .for_each(|(d, s)| d.copy_from_slice(&s[..row]));
+        });
+        back.staging.buffer.unmap();
+        if copied.is_ok() {
+            back.staging.busy.set(false);
+        }
+        copied.is_ok()
     }
 
     /// Waits until the picture is ready to be read, or the card fails.
@@ -1090,6 +1155,20 @@ impl Painter {
     /// `finish_readback` once something else has been done meanwhile.
     pub fn start_readback(&mut self, c: Canvas) -> Readback {
         self.work.start_readback(&c.tex)
+    }
+
+    /// As `start_readback`, and the picture converted to NV12 on the card,
+    /// coming back in the same batch. For a size `nv12::fits`.
+    pub fn start_readback_nv12(&mut self, c: Canvas) -> Readback {
+        let [luma, chroma] = self.work.nv12_planes(&c.tex);
+        let mut all = self.work.start_readbacks(&[&c.tex, &luma, &chroma]);
+        let mut first = all.remove(0);
+        first.planes = all;
+        first
+    }
+
+    pub fn finish_readback_nv12(&mut self, back: Readback, out: &mut Frame, nv: &mut Nv12) {
+        self.work.finish_readback_nv12(back, out, nv);
     }
 
     pub fn finish_readback(&mut self, back: Readback, out: &mut Frame) {

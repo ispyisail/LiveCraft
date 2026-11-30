@@ -153,7 +153,7 @@ impl Engine {
                 .to_string_lossy()
                 .into_owned();
             let opened = std::fs::create_dir_all(dir).map_err(|e| e.to_string()).and_then(|()| {
-                Encoder::start(Spec {
+                Encoder::start_program(Spec {
                     label: t!("outputs.recording_n", n = n + 1),
                     target: Target::File { path: path.clone(), split_minutes: cfg.split_minutes },
                     codec: cfg.encoder().to_string(),
@@ -249,9 +249,9 @@ impl Engine {
             audio: AudioPick::MASTER,
         };
         let label = t!("outputs.streaming_shared", count = shared.len());
-        let mut started = vec![Encoder::start(spec(label, shared, lead))?];
+        let mut started = vec![Encoder::start_program(spec(label, shared, lead))?];
         for (n, c) in ready.iter().enumerate().filter(|(n, c)| *n > 0 && !c.shared) {
-            match Encoder::start(spec(t!("outputs.streaming_n", n = n + 1), vec![address(c)], c)) {
+            match Encoder::start_program(spec(t!("outputs.streaming_n", n = n + 1), vec![address(c)], c)) {
                 Ok(e) => started.push(e),
                 Err(e) => {
                     finish_later(started, Duration::from_secs(3));
