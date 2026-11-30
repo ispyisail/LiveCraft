@@ -27,6 +27,21 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// How this file's pictures are piped, from what ffprobe says of it.
+    /// Only a plain file is asked about: a numbered series or a disc has
+    /// other options, and stays RGBA.
+    #[cfg(test)]
+    pub(crate) fn pipe_for_test(&self, w: usize, h: usize) -> Pipe {
+        self.pipe(w, h)
+    }
+
+    fn pipe(&self, w: usize, h: usize) -> Pipe {
+        match self.input_args.as_slice() {
+            [flag, path] if flag == "-i" => Pipe::file(decode::look(path).as_ref(), w, h),
+            _ => Pipe::Rgba,
+        }
+    }
+
     pub fn file(path: String, looped: bool, mark_in: u64, mark_out: u64, rate: f32, audio: bool) -> Self {
         // One limit for pictures and sound, or they would run at different speeds.
         let rate = if rate > 0.0 { rate.clamp(0.05, 8.0) } else { 1.0 };
@@ -217,12 +232,13 @@ fn play_once(
     fps: u32,
     choice: &CardChoice,
 ) -> End {
-    let size = w * h * 4;
+    let pipe = spec.pipe(w, h);
+    let size = pipe.bytes(w, h);
     let frame_ms = 1000.0 / fps as f64;
     let vf = if (spec.rate - 1.0).abs() < 0.001 {
-        fit_filter(w, h, fps)
+        fit_filter(w, h, fps, pipe)
     } else {
-        format!("setpts=PTS/{},{}", spec.rate, fit_filter(w, h, fps))
+        format!("setpts=PTS/{},{}", spec.rate, fit_filter(w, h, fps, pipe))
     };
     let card = choice.now();
     let mut cmd = ffmpeg();
@@ -235,7 +251,7 @@ fn play_once(
     let spawned = cmd
         .args(spec.time_args(start_ms))
         .args(&spec.input_args)
-        .args(["-an", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+        .args(["-an", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", pipe.pix_fmt(), "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -254,7 +270,7 @@ fn play_once(
 
     let audio_stop = Arc::new(AtomicBool::new(false));
     let pump = spec.with_audio.then(|| start_audio(rt, spec, start_ms, audio_stop.clone())).flatten();
-    let mut buf = Frame::new(w, h);
+    let mut buf = Slot::new(pipe, w, h);
     let mut shown: u64 = 0;
     let mut anchor = Instant::now();
     let mut first_done = false;
@@ -281,7 +297,7 @@ fn play_once(
             shown = 0;
             continue;
         }
-        if out.read_exact(&mut buf.data[..size]).is_err() {
+        if out.read_exact(&mut buf.bytes()[..size]).is_err() {
             if card.is_some() && !rt.stopped() && (!first_done || rt.ended_badly(pid)) {
                 break End::CardFailed { shown: first_done };
             }
@@ -289,7 +305,7 @@ fn play_once(
         }
         first_done = true;
         rt.clear_status();
-        buf = rt.publish(buf).unwrap_or_else(|| Frame::new(w, h));
+        buf = buf.publish(rt, w, h);
         if spec.chapters {
             follow_chapter(rt);
         }
@@ -660,8 +676,12 @@ fn first_picture_s(file: &str) -> std::io::Result<Option<f64>> {
 /// picked by their own timestamps, `first` being the file's first picture.
 fn clip_decoder(clip: &ReplayClip, first: f64, w: usize, h: usize) -> std::io::Result<std::process::Child> {
     let rough = (clip.from_s - 3.0).max(0.0);
-    let pick =
-        format!("trim=start={:.6}:end={:.6},{}", first + clip.from_s, first + clip.to_s, fit_scale(w, h));
+    let pick = format!(
+        "trim=start={:.6}:end={:.6},{}",
+        first + clip.from_s,
+        first + clip.to_s,
+        fit_scale(w, h, Pipe::Rgba)
+    );
     ffmpeg()
         .args(["-copyts", "-noaccurate_seek", "-ss", &format!("{rough:.6}"), "-i", &clip.file])
         .args([
