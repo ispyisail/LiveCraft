@@ -854,6 +854,8 @@ impl Engine {
             if let Some(now_using) = m.choose_painter(wanted, gpu::Painter::open_soon) {
                 *self.compositor.lock().unwrap() = now_using;
             }
+            // Decoders started from now on pipe what this compositor works on.
+            crate::sources::composing_on_card(wanted && !m.gpu_refused, rts.values().cloned());
             let c = Ctx { plan: &plan, rts: &rts };
             let t0 = Instant::now();
             // Before composing, so a delay shown on air is of this very tick.

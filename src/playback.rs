@@ -27,17 +27,17 @@ pub struct Spec {
 }
 
 impl Spec {
+    #[cfg(test)]
+    pub(crate) fn pipe_for_test(&self, on_card: bool, w: usize, h: usize) -> Pipe {
+        self.pipe(on_card, w, h)
+    }
+
     /// How this file's pictures are piped, from what ffprobe says of it.
     /// Only a plain file is asked about: a numbered series or a disc has
     /// other options, and stays RGBA.
-    #[cfg(test)]
-    pub(crate) fn pipe_for_test(&self, w: usize, h: usize) -> Pipe {
-        self.pipe(w, h)
-    }
-
-    fn pipe(&self, w: usize, h: usize) -> Pipe {
+    fn pipe(&self, on_card: bool, w: usize, h: usize) -> Pipe {
         match self.input_args.as_slice() {
-            [flag, path] if flag == "-i" => Pipe::file(decode::look(path).as_ref(), w, h),
+            [flag, path] if flag == "-i" => Pipe::file(on_card, decode::look(path).as_ref(), w, h),
             _ => Pipe::Rgba,
         }
     }
@@ -232,7 +232,7 @@ fn play_once(
     fps: u32,
     choice: &CardChoice,
 ) -> End {
-    let pipe = spec.pipe(w, h);
+    let pipe = spec.pipe(rt.on_card.load(Ordering::Relaxed), w, h);
     let size = pipe.bytes(w, h);
     let frame_ms = 1000.0 / fps as f64;
     let vf = if (spec.rate - 1.0).abs() < 0.001 {

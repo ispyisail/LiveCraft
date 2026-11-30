@@ -569,8 +569,12 @@ impl Work {
         let chroma = self.upload_plane(chroma, w / 2, h / 2, wgpu::TextureFormat::Rg8Unorm);
         let out = self.texture(w, h, FORMAT);
         let k = n.matrix.factors();
-        let params =
-            Params { shift: [k[0], k[1], k[2], k[3]], flags: [k[4] as u32, 0, 0, 0], ..Params::default() };
+        let params = Params {
+            rect: n.fit.map(|v| v as f32),
+            shift: [k[0], k[1], k[2], k[3]],
+            flags: [k[4] as u32, 0, 0, 0],
+            ..Params::default()
+        };
         self.draw(&out, Pass::FromNv12, [0, 0, w, h], &params, [Some(&luma), Some(&chroma), None], None);
         out
     }

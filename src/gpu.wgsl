@@ -441,6 +441,10 @@ fn chroma_at(x: i32, y: i32) -> vec2<i32> {
 
 @fragment
 fn fs_nv12(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    // `rect` holds where the picture lies; the padding around it is clear.
+    if (pos.x < P.rect.x || pos.x >= P.rect.z || pos.y < P.rect.y || pos.y >= P.rect.w) {
+        return vec4<f32>(0.0);
+    }
     let x = i32(pos.x);
     let y = i32(pos.y);
     let uv = chroma_at(x, y) - vec2<i32>(128);

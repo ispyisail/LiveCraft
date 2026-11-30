@@ -126,6 +126,11 @@ pub struct InputRt {
     /// The matrix the decoder's pictures are in, as 0 (not told yet), 1 for
     /// BT.709 and 2 for BT.601: read from ffmpeg's log as it opens the source.
     matrix: AtomicU8,
+    /// The source's size as the log gave it, width and height in the two
+    /// halves, 0 until it has.
+    source_size: AtomicU64,
+    /// The mixer composes on the card: what a decoder started now pipes. See `Pipe`.
+    pub(crate) on_card: AtomicBool,
     /// The RGBA made of the NV12 picture last asked for, for those who need it.
     converted: Mutex<Option<(Weak<Nv12>, Arc<Frame>)>>,
     pub seq: AtomicU64,
@@ -236,6 +241,8 @@ impl InputRt {
         Arc::new(Self {
             frame: Mutex::new(None),
             matrix: AtomicU8::new(0),
+            source_size: AtomicU64::new(0),
+            on_card: AtomicBool::new(ON_CARD.load(Ordering::Relaxed)),
             converted: Mutex::new(None),
             seq: AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -423,6 +430,10 @@ impl InputRt {
     /// its log named.
     pub(crate) fn publish_nv12(&self, mut n: Nv12) -> Option<Nv12> {
         n.matrix = self.matrix();
+        let size = self.source_size.load(Ordering::Relaxed);
+        if size != 0 {
+            n.fit = crate::nv12::fitted((size >> 32) as usize, (size & 0xffff_ffff) as usize, n.w, n.h);
+        }
         let old = self.frame.lock().unwrap().replace(InputPicture::Nv12(Arc::new(n)));
         self.seq.fetch_add(1, Ordering::Release);
         self.last_pic_ms.store(clock_ms(), Ordering::Relaxed);
@@ -532,12 +543,15 @@ pub fn ffmpeg() -> Command {
 /// (the mixer makes the RGBA where it draws, see `InputPicture`). The choice
 /// is made here, for every input that has a decoder:
 ///
-/// - NV12 when the picture has no alpha and nothing is left transparent. A
-///   source that does not fill the picture (a 4:3 camera in a 16:9 project)
-///   leaves bars: the RGBA chain makes them transparent, so what is under
-///   shows through, and NV12 cannot say so. A file is known (see
-///   `decode::Look`) and goes NV12 only when it fills the picture; a live
-///   source is not known beforehand, and its bars are black.
+/// - NV12 only while the mixer composes on the graphics card (`on_card`):
+///   the processor's compositor works on RGBA, so with no card, or a lost
+///   one, inputs started from then on pipe RGBA as before. A source already
+///   running when the card is lost keeps piping NV12 until it restarts, and
+///   is converted on the processor meanwhile.
+/// - NV12 when the picture has no alpha. A source that does not fill the
+///   picture (a 4:3 camera in a 16:9 project) leaves bars, which are
+///   transparent as in the RGBA chain: the picture carries where it lies
+///   (`Nv12::fit`, worked out from the size in ffmpeg's log).
 /// - RGBA for everything else: a file with an alpha channel (or one not
 ///   known yet), image sequences, DVDs, replays.
 ///
@@ -548,17 +562,33 @@ pub(crate) enum Pipe {
     Nv12,
 }
 
+/// Whether the mixer composes on the card, for inputs started before it
+/// has said otherwise: the card is wanted until the mixer finds it is not.
+static ON_CARD: AtomicBool = AtomicBool::new(true);
+
+/// The mixer's word on whether it composes on the card, for the inputs
+/// started from now on and (see `InputRt::on_card`) those running.
+pub(crate) fn composing_on_card(on: bool, rts: impl IntoIterator<Item = Arc<InputRt>>) {
+    ON_CARD.store(on, Ordering::Relaxed);
+    for rt in rts {
+        rt.on_card.store(on, Ordering::Relaxed);
+    }
+}
+
 impl Pipe {
     /// A camera, stream or screen: no alpha.
-    pub fn live(w: usize, h: usize) -> Pipe {
-        if w.is_multiple_of(2) && h.is_multiple_of(2) && w >= 2 && h >= 2 { Pipe::Nv12 } else { Pipe::Rgba }
+    pub fn live(on_card: bool, w: usize, h: usize) -> Pipe {
+        if on_card && w.is_multiple_of(2) && h.is_multiple_of(2) && w >= 2 && h >= 2 {
+            Pipe::Nv12
+        } else {
+            Pipe::Rgba
+        }
     }
 
-    /// A file, once ffprobe has said what it holds: only a picture with no
-    /// alpha that fills the output (to within a pixel of rounding) goes NV12.
-    pub fn file(look: Option<&decode::Look>, w: usize, h: usize) -> Pipe {
+    /// A file, once ffprobe has said what it holds: a picture with no alpha.
+    pub fn file(on_card: bool, look: Option<&decode::Look>, w: usize, h: usize) -> Pipe {
         match look {
-            Some(l) if l.opaque && l.fills(w, h) => Pipe::live(w, h),
+            Some(l) if l.opaque => Pipe::live(on_card, w, h),
             _ => Pipe::Rgba,
         }
     }
@@ -1045,6 +1075,7 @@ pub(crate) fn watch_log(rt: &Arc<InputRt>, child: &mut Child) -> Arc<Mutex<Strin
     let last = Arc::new(Mutex::new(String::new()));
     // A new process may open another source: its log says again.
     rt.matrix.store(0, Ordering::Relaxed);
+    rt.source_size.store(0, Ordering::Relaxed);
     if let Some(err) = child.stderr.take() {
         let (rt, sink) = (rt.clone(), last.clone());
         thread::spawn(move || {
@@ -1061,6 +1092,9 @@ pub(crate) fn watch_log(rt: &Arc<InputRt>, child: &mut Child) -> Arc<Mutex<Strin
                     && let Some(m) = Matrix::from_stream_line(&line)
                 {
                     rt.set_matrix(m);
+                    if let Some((sw, sh)) = crate::nv12::stream_size(&line) {
+                        rt.source_size.store(((sw as u64) << 32) | sh as u64, Ordering::Relaxed);
+                    }
                 }
                 if let (false, Some((n, ms))) = (in_output, parse_chapter(&line)) {
                     let mut chapters = rt.chapters.lock().unwrap();
@@ -1278,7 +1312,7 @@ fn run_capture_with(
     fps: u32,
     card: Option<Hardware>,
 ) {
-    let pipe = Pipe::live(w, h);
+    let pipe = Pipe::live(rt.on_card.load(Ordering::Relaxed), w, h);
     let size = pipe.bytes(w, h);
     let mut state = CardState::new(card.is_some());
     let mut tries = crate::capture_mode::Fallback::new(fallback.is_some());
@@ -1597,6 +1631,7 @@ mod tests {
             return;
         }
         let rt = InputRt::new(false, true);
+        rt.on_card.store(true, Ordering::Relaxed);
         let worker = rt.clone();
         // 1280x720 untagged: HD, so BT.709 by the size. A colour made in 709.
         let args = [
@@ -1620,12 +1655,80 @@ mod tests {
         rt.shutdown();
     }
 
-    /// A 4:3 picture in a 16:9 output: NV12 would turn the bars black where
-    /// RGBA leaves them see-through, so a file that does not fill the output
-    /// stays RGBA, and so does one with alpha. The pipe really is what the
-    /// choice says.
+    /// What is piped follows what composes: NV12 only on the card, and only
+    /// for even sizes. A running source is told when that changes.
     #[test]
-    fn a_file_is_piped_as_nv12_only_when_it_fills_the_output_without_alpha() {
+    fn nv12_is_piped_only_while_the_card_composes() {
+        assert_eq!(Pipe::live(true, 1920, 1080), Pipe::Nv12);
+        assert_eq!(Pipe::live(false, 1920, 1080), Pipe::Rgba, "the processor composes RGBA");
+        assert_eq!(Pipe::live(true, 1921, 1080), Pipe::Rgba, "no whole chroma blocks");
+        let opaque = decode::Look { opaque: true };
+        let alpha = decode::Look { opaque: false };
+        assert_eq!(Pipe::file(true, Some(&opaque), 640, 360), Pipe::Nv12);
+        assert_eq!(Pipe::file(false, Some(&opaque), 640, 360), Pipe::Rgba);
+        assert_eq!(Pipe::file(true, Some(&alpha), 640, 360), Pipe::Rgba);
+        assert_eq!(Pipe::file(true, None, 640, 360), Pipe::Rgba, "unknown is safe");
+        let rt = InputRt::new(false, true);
+        composing_on_card(false, [rt.clone()]);
+        assert!(!rt.on_card.load(Ordering::Relaxed));
+        composing_on_card(true, [rt.clone()]);
+        assert!(rt.on_card.load(Ordering::Relaxed));
+    }
+
+    /// A 4:3 picture in a 16:9 output has see-through bars on NV12 as it has
+    /// on RGBA, in the same place (to the chroma's even offset), live and from
+    /// a file.
+    #[test]
+    fn the_bars_of_a_picture_that_does_not_fill_the_output_are_clear_on_nv12() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("livecraft-bars-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("boxed.mp4").to_string_lossy().into_owned();
+        let made = ffmpeg()
+            .args(["-y", "-f", "lavfi", "-i", "testsrc2=s=480x360:r=25:d=1"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", &file])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let (w, h) = (640, 360);
+        // The columns left clear in the middle row.
+        let clear =
+            |f: &Frame| -> Vec<bool> { (0..w).map(|x| f.data[(h / 2 * w + x) * 4 + 3] == 0).collect() };
+        let run = |nv12: bool, live: bool| {
+            let rt = InputRt::new(false, true);
+            rt.on_card.store(nv12, Ordering::Relaxed);
+            let worker = rt.clone();
+            let name = file.clone();
+            if live {
+                let args = vec!["-i".to_string(), name];
+                thread::spawn(move || run_capture(&worker, args, w, h, 25, None));
+            } else {
+                let spec = playback::Spec::file(name, true, 0, 0, 1.0, false);
+                thread::spawn(move || playback::run_file(&worker, spec, w, h, 25, None));
+            }
+            wait_for("pictures", || rt.seq() >= 8);
+            // Once the log has been read, which comes before a few pictures.
+            let picture = rt.latest_picture();
+            assert_eq!(matches!(picture, Some(InputPicture::Nv12(_))), nv12);
+            let f = rt.latest().unwrap();
+            rt.shutdown();
+            f
+        };
+        let reference = clear(&run(false, true));
+        assert!(reference[0] && reference[79] && !reference[81] && !reference[w - 81] && reference[w - 1]);
+        for live in [true, false] {
+            let bars = clear(&run(true, live));
+            let off = bars.iter().zip(&reference).filter(|(a, b)| a != b).count();
+            assert!(off <= 2, "live {live}: {off} columns differ from the RGBA chain's bars");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file with alpha stays RGBA, and the pipe really is what the choice says.
+    #[test]
+    fn a_file_is_piped_as_nv12_only_without_alpha() {
         if !have_ffmpeg() {
             return;
         }
@@ -1650,14 +1753,15 @@ mod tests {
             &["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"],
         );
         let pipe = |file: &str| {
-            playback::Spec::file(file.to_string(), false, 0, 0, 1.0, false).pipe_for_test(640, 360)
+            playback::Spec::file(file.to_string(), false, 0, 0, 1.0, false).pipe_for_test(true, 640, 360)
         };
         assert_eq!(pipe(&plain), Pipe::Nv12);
-        assert_eq!(pipe(&boxed), Pipe::Rgba, "its bars are see-through");
+        assert_eq!(pipe(&boxed), Pipe::Nv12, "its bars are clear, see `Nv12::fit`");
         assert_eq!(pipe(&alpha), Pipe::Rgba, "it has alpha");
         assert_eq!(pipe(&dir.join("missing.mp4").to_string_lossy()), Pipe::Rgba, "unknown is safe");
         // And the file plays, as NV12, through the real player.
         let rt = InputRt::new(false, true);
+        rt.on_card.store(true, Ordering::Relaxed);
         let worker = rt.clone();
         let spec = playback::Spec::file(plain, true, 0, 0, 1.0, false);
         thread::spawn(move || playback::run_file(&worker, spec, 640, 360, 25, None));
