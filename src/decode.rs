@@ -45,23 +45,8 @@ const LOOK_WAIT: Duration = Duration::from_millis(1500);
 /// What a file's picture is like, as far as piping it goes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
-    pub w: usize,
-    pub h: usize,
     /// No alpha channel.
     pub opaque: bool,
-}
-
-impl Look {
-    /// Whether the picture fitted into `w`×`h` as ffmpeg does it (whole, keeping
-    /// its shape) leaves no bars, to within the pixel of rounding.
-    pub fn fills(&self, w: usize, h: usize) -> bool {
-        if self.w == 0 || self.h == 0 {
-            return false;
-        }
-        let k = (w as f64 / self.w as f64).min(h as f64 / self.h as f64);
-        let (fw, fh) = ((self.w as f64 * k).round() as usize, (self.h as f64 * k).round() as usize);
-        fw.abs_diff(w) <= 1 && fh.abs_diff(h) <= 1
-    }
 }
 
 /// Whether a pixel format ffprobe names has no alpha, of the ones known to
@@ -161,7 +146,7 @@ impl Picture {
 
     fn look(&self) -> Option<Look> {
         let pix = self.pix_fmt.as_deref()?;
-        Some(Look { w: self.width as usize, h: self.height as usize, opaque: opaque(pix) })
+        Some(Look { opaque: opaque(pix) })
     }
 
     fn worth_the_card(&self) -> bool {
@@ -301,7 +286,7 @@ mod tests {
     fn the_pixel_format_tells_whether_there_is_alpha() {
         let p = Picture::parse("h264,1920,1080,yuv420p,50/1\r").unwrap();
         assert_eq!(p.fps, 50.0);
-        assert_eq!(p.look(), Some(Look { w: 1920, h: 1080, opaque: true }));
+        assert_eq!(p.look(), Some(Look { opaque: true }));
         for opaque_one in ["yuvj422p", "nv12", "yuv422p10le", "rgb24", "gbrp", "p010le"] {
             assert!(opaque(opaque_one), "{opaque_one}");
         }
@@ -312,18 +297,6 @@ mod tests {
         }
         assert_eq!(Picture::parse("png,64,64,rgba,25/1").unwrap().look().map(|l| l.opaque), Some(false));
         assert_eq!(Picture::parse("h264,1920,1080,25/1").unwrap().look(), None, "no format asked for");
-    }
-
-    #[test]
-    fn only_a_picture_that_fills_the_output_goes_nv12() {
-        let look = |w, h| Look { w, h, opaque: true };
-        assert!(look(1920, 1080).fills(1920, 1080));
-        assert!(look(1280, 720).fills(1920, 1080), "scaled up to fit exactly");
-        assert!(look(3840, 2160).fills(1280, 720));
-        assert!(!look(1440, 1080).fills(1920, 1080), "bars at the sides");
-        assert!(!look(720, 576).fills(1920, 1080));
-        assert!(!look(1920, 800).fills(1920, 1080), "bars above and below");
-        assert!(!look(0, 0).fills(1920, 1080));
     }
 
     #[test]

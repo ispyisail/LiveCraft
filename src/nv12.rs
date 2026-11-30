@@ -21,6 +21,34 @@ pub struct Nv12 {
     pub data: Vec<u8>,
     /// What the differences mean. BT.709 for the encoders' pictures.
     pub matrix: Matrix,
+    /// Where the picture itself lies (left, top, right, bottom) when the
+    /// source did not fill it: outside is the transparent padding the RGBA
+    /// chain makes. The whole picture, as it comes from the encoders' side.
+    pub fit: [usize; 4],
+}
+
+/// Where ffmpeg puts a `sw`×`sh` source fitted into `w`×`h` as `fit_scale`
+/// says (kept in shape, sides to even numbers, centred, offsets even for the
+/// chroma): left, top, right, bottom.
+pub fn fitted(sw: usize, sh: usize, w: usize, h: usize) -> [usize; 4] {
+    if sw == 0 || sh == 0 {
+        return [0, 0, w, h];
+    }
+    let k = (w as f64 / sw as f64).min(h as f64 / sh as f64);
+    let even = |v: f64| (((v / 2.0).round() * 2.0) as usize).clamp(2, usize::MAX);
+    let (iw, ih) = (even(sw as f64 * k).min(w), even(sh as f64 * k).min(h));
+    let (x, y) = (((w - iw) / 2) & !1, ((h - ih) / 2) & !1);
+    [x, y, x + iw, y + ih]
+}
+
+/// The size of the picture in a line of ffmpeg's log describing an input
+/// stream, as `Matrix::from_stream_line` reads it.
+pub fn stream_size(line: &str) -> Option<(usize, usize)> {
+    let line = &line[line.find("Video:")?..];
+    line.split([',', ' ']).find_map(|t| {
+        let (w, h) = t.split_once('x')?;
+        Some((w.parse::<usize>().ok().filter(|w| *w > 0)?, h.parse::<usize>().ok().filter(|h| *h > 0)?))
+    })
 }
 
 /// The colour matrix a picture's YUV is in. What an input's pipe carries is
@@ -60,13 +88,7 @@ impl Matrix {
         });
         named.or_else(|| {
             // Raw devices say nothing of colour: the size is all there is.
-            let (w, h) = line.split([',', ' ']).find_map(|t| {
-                let (w, h) = t.split_once('x')?;
-                Some((
-                    w.parse::<usize>().ok().filter(|w| *w > 0)?,
-                    h.parse::<usize>().ok().filter(|h| *h > 0)?,
-                ))
-            })?;
+            let (w, h) = stream_size(line)?;
             Some(Matrix::assumed_for(w, h))
         })
     }
@@ -133,7 +155,7 @@ fn level(k: [i32; 3], [r, g, b]: [i32; 3], base: i32) -> u8 {
 
 impl Nv12 {
     pub fn new(w: usize, h: usize) -> Self {
-        Self { w, h, data: vec![0; w * h + w * h / 2], matrix: Matrix::Bt709 }
+        Self { w, h, data: vec![0; w * h + w * h / 2], matrix: Matrix::Bt709, fit: [0, 0, w, h] }
     }
 
     /// For a picture about to be overwritten whole, as a pipe does: a spare
@@ -141,7 +163,7 @@ impl Nv12 {
     pub fn for_overwrite(w: usize, h: usize) -> Self {
         let len = w * h + w * h / 2;
         let data = crate::frame::spare(len).unwrap_or_else(|| vec![0; len]);
-        Self { w, h, data, matrix: Matrix::Bt709 }
+        Self { w, h, data, matrix: Matrix::Bt709, fit: [0, 0, w, h] }
     }
 
     /// The pixel's luma, then the blue and red differences found between the
@@ -166,8 +188,19 @@ impl Nv12 {
         yuv_to_rgb(k, yy, u, v)
     }
 
-    /// The picture as opaque RGBA: the processor's conversion, for when there
-    /// is no card, and the reference the card's is held to.
+    /// One pixel of the RGBA: transparent black where the source left padding.
+    fn rgba_at(&self, x: usize, y: usize, k: &[i32; 5]) -> [u8; 4] {
+        let [x0, y0, x1, y1] = self.fit;
+        if x < x0 || x >= x1 || y < y0 || y >= y1 {
+            return [0; 4];
+        }
+        let [r, g, b] = self.rgb_at(x, y, k);
+        [r, g, b, 255]
+    }
+
+    /// The picture as RGBA, opaque but for any padding (see `fit`): the
+    /// processor's conversion, for when there is no card, and the reference
+    /// the card's is held to.
     pub fn to_rgba(&self, out: &mut Frame) {
         debug_assert_eq!((out.w, out.h), (self.w, self.h));
         let k = self.matrix.factors();
@@ -179,6 +212,11 @@ impl Nv12 {
         out.data.par_chunks_mut((w * 4).max(1)).enumerate().with_min_len(ROWS).for_each_init(
             || vec![[0i32; 2]; cw],
             |line, (y, row)| {
+                let [fx0, fy0, fx1, fy1] = self.fit;
+                if y < fy0 || y >= fy1 {
+                    row.fill(0);
+                    return;
+                }
                 let (y0, y1, wy) = near(y, ch);
                 for (c, v) in line.iter_mut().enumerate() {
                     for (k, v) in v.iter_mut().enumerate() {
@@ -195,8 +233,13 @@ impl Nv12 {
                     let even = [0, 1].map(|k| (prev[k] + here[k] * 3 + 8) >> 4);
                     let odd = [0, 1].map(|k| (here[k] * 3 + next[k] + 8) >> 4);
                     for (i, uv) in [even, odd].into_iter().enumerate() {
-                        let [r, g, b] = yuv_to_rgb(&k, luma[2 * c + i] as i32, uv[0], uv[1]);
-                        pair[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
+                        let x = 2 * c + i;
+                        pair[i * 4..i * 4 + 4].copy_from_slice(&if x < fx0 || x >= fx1 {
+                            [0; 4]
+                        } else {
+                            let [r, g, b] = yuv_to_rgb(&k, luma[x] as i32, uv[0], uv[1]);
+                            [r, g, b, 255]
+                        });
                     }
                 }
             },
@@ -216,11 +259,10 @@ impl Nv12 {
                 let sx = (x * sw / tw).min(sw - 1);
                 let sx1 = (sx + sw / tw / 2).min(sw - 1);
                 let four =
-                    [(sx, sy), (sx1, sy), (sx, sy1), (sx1, sy1)].map(|(px, py)| self.rgb_at(px, py, &k));
-                for c in 0..3 {
+                    [(sx, sy), (sx1, sy), (sx, sy1), (sx1, sy1)].map(|(px, py)| self.rgba_at(px, py, &k));
+                for c in 0..4 {
                     d[x * 4 + c] = (four.iter().map(|p| p[c] as u32).sum::<u32>() / 4) as u8;
                 }
-                d[x * 4 + 3] = 255;
             }
         });
         out
@@ -489,6 +531,10 @@ mod tests {
         {
             let mut n = Nv12::new(w, h);
             n.matrix = matrix;
+            // Whole for the small ones, padding around for the rest.
+            if w > 4 && h >= 4 {
+                n.fit = [2, 2, w - 2, h - 2];
+            }
             for v in n.data.iter_mut() {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 *v = (seed >> 24) as u8;
@@ -498,9 +544,45 @@ mod tests {
             let k = matrix.factors();
             for y in 0..h {
                 for x in 0..w {
-                    let [r, g, b] = n.rgb_at(x, y, &k);
-                    assert_eq!(&quick.data[(y * w + x) * 4..][..4], &[r, g, b, 255], "{w}x{h} at {x},{y}");
+                    let want = n.rgba_at(x, y, &k);
+                    assert_eq!(&quick.data[(y * w + x) * 4..][..4], &want, "{w}x{h} at {x},{y}");
                 }
+            }
+        }
+    }
+
+    /// Where ffmpeg really puts a source (sizes measured with the same
+    /// `scale` filter as `fit_scale`): bars at the sides, above and below,
+    /// sides to even numbers, offsets even.
+    #[test]
+    fn the_fitted_rectangle_is_where_ffmpeg_puts_the_picture() {
+        assert_eq!(fitted(480, 360, 640, 360), [80, 0, 560, 360]);
+        assert_eq!(fitted(480, 360, 1920, 1080), [240, 0, 1680, 1080]);
+        assert_eq!(fitted(720, 576, 640, 360), [94, 0, 544, 360]);
+        assert_eq!(fitted(1920, 800, 640, 360), [0, 46, 640, 312]);
+        assert_eq!(fitted(1000, 563, 1920, 1080), [0, 0, 1918, 1080]);
+        assert_eq!(fitted(641, 359, 640, 360), [0, 0, 640, 358]);
+        assert_eq!(fitted(100, 333, 640, 360), [266, 0, 374, 360]);
+        assert_eq!(fitted(1920, 1080, 1920, 1080), [0, 0, 1920, 1080]);
+        assert_eq!(fitted(3840, 2160, 1920, 1080), [0, 0, 1920, 1080]);
+        assert_eq!(fitted(0, 0, 640, 360), [0, 0, 640, 360], "unknown: all of it");
+    }
+
+    #[test]
+    fn padding_is_clear_and_the_picture_opaque() {
+        let mut n = Nv12::new(8, 4);
+        n.data[..32].fill(100);
+        n.data[32..].fill(128);
+        n.fit = [2, 0, 6, 4];
+        let mut f = Frame::new(8, 4);
+        n.to_rgba(&mut f);
+        for x in 0..8 {
+            let p = &f.data[x * 4..x * 4 + 4];
+            if (2..6).contains(&x) {
+                assert_eq!(p[3], 255);
+                assert!(p[0] > 0);
+            } else {
+                assert_eq!(p, &[0, 0, 0, 0], "column {x}");
             }
         }
     }

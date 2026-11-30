@@ -817,7 +817,12 @@ fn the_card_converts_an_inputs_nv12_as_the_processor_does() {
     for (matrix, (w, h)) in
         [(nv12::Matrix::Bt709, (96, 54)), (nv12::Matrix::Bt601, (50, 30)), (nv12::Matrix::Bt709, (6, 2))]
     {
-        let n = Arc::new(raw_nv12(w, h, matrix));
+        let mut n = raw_nv12(w, h, matrix);
+        if w > 8 {
+            // Padding around the picture, clear on both.
+            n.fit = [4, 2, w - 6, h - 2];
+        }
+        let n = Arc::new(n);
         let mut reference = Frame::new(w, h);
         n.to_rgba(&mut reference);
         let pic = p.source_nv12(n.clone(), &|| unreachable!("the card has its own way"));
@@ -831,7 +836,10 @@ fn the_card_converts_an_inputs_nv12_as_the_processor_does() {
         let worst =
             on_card.data.iter().zip(&reference.data).map(|(a, b)| (*a as i32 - *b as i32).abs()).max();
         assert!(worst.unwrap_or(0) <= 1, "{matrix:?} {w}x{h}: largest difference {worst:?}");
-        assert!(on_card.data.chunks(4).all(|p| p[3] == 255), "NV12 is opaque");
+        let opaque = on_card.data.chunks(4).filter(|p| p[3] == 255).count();
+        let [x0, y0, x1, y1] = n.fit;
+        assert_eq!(opaque, (x1 - x0) * (y1 - y0), "opaque inside the picture, clear around it");
+        assert!(on_card.data.chunks(4).all(|p| p[3] == 255 || p == [0; 4]));
         // And without the trip to the card, the processor's own picture.
         let lone = p.source_nv12(n.clone(), &|| unreachable!());
         let direct = p.frame(&lone);
