@@ -33,6 +33,77 @@ enum State {
 
 static KNOWN: Mutex<BTreeMap<String, Entry>> = Mutex::new(BTreeMap::new());
 
+/// What ffprobe said of each file's picture, as it was when asked: it chooses
+/// how the file's pictures are piped (see `sources::Pipe`).
+static LOOKS: Mutex<BTreeMap<String, (Option<(SystemTime, u64)>, Look)>> = Mutex::new(BTreeMap::new());
+
+/// How long a file starting waits for what ffprobe says of it, the first
+/// time it is asked about. After that, or for a file the lists asked about
+/// ahead, there is nothing to wait for.
+const LOOK_WAIT: Duration = Duration::from_millis(1500);
+
+/// What a file's picture is like, as far as piping it goes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    pub w: usize,
+    pub h: usize,
+    /// No alpha channel.
+    pub opaque: bool,
+}
+
+impl Look {
+    /// Whether the picture fitted into `w`×`h` as ffmpeg does it (whole, keeping
+    /// its shape) leaves no bars, to within the pixel of rounding.
+    pub fn fills(&self, w: usize, h: usize) -> bool {
+        if self.w == 0 || self.h == 0 {
+            return false;
+        }
+        let k = (w as f64 / self.w as f64).min(h as f64 / self.h as f64);
+        let (fw, fh) = ((self.w as f64 * k).round() as usize, (self.h as f64 * k).round() as usize);
+        fw.abs_diff(w) <= 1 && fh.abs_diff(h) <= 1
+    }
+}
+
+/// Whether a pixel format ffprobe names has no alpha, of the ones known to
+/// have none: an unknown one is taken to have it, which only costs speed.
+fn opaque(pix_fmt: &str) -> bool {
+    const PLAIN: [&str; 12] = [
+        "nv12", "nv21", "gray", "gray10le", "gray12le", "rgb24", "bgr24", "uyvy422", "yuyv422", "yvyu422",
+        "rgb0", "bgr0",
+    ];
+    (pix_fmt.starts_with("yuv") && !pix_fmt.starts_with("yuva"))
+        || pix_fmt.starts_with("p0")
+        || pix_fmt.starts_with("p2")
+        || pix_fmt.starts_with("p4")
+        || (pix_fmt.starts_with("gbrp") && !pix_fmt.starts_with("gbrap"))
+        || PLAIN.contains(&pix_fmt)
+}
+
+/// What is known of a file's picture, waiting a moment for ffprobe the first
+/// time. `None` when it could not tell in time, or the file has no picture.
+pub fn look(path: &str) -> Option<Look> {
+    let found = || {
+        let known = LOOKS.lock().unwrap();
+        known.get(path).filter(|(stamp, _)| *stamp == self::stamp(path)).map(|(_, l)| l.clone())
+    };
+    if let Some(l) = found() {
+        return Some(l);
+    }
+    ask_ahead(vec![path.to_string()]);
+    let until = Instant::now() + LOOK_WAIT;
+    while Instant::now() < until {
+        if let Some(l) = found() {
+            return Some(l);
+        }
+        if !matches!(KNOWN.lock().unwrap().get(path), Some(Entry { state: State::Probing, .. })) {
+            // Answered without a picture, or not at all.
+            return found();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    None
+}
+
 /// How long ffprobe may take, and how long a failed answer is believed.
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
 const RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -61,16 +132,23 @@ struct Picture {
     width: u64,
     height: u64,
     fps: f64,
+    /// Missing when the line did not ask for it.
+    pix_fmt: Option<String>,
 }
 
 impl Picture {
-    /// Reads ffprobe's `codec_name,width,height,avg_frame_rate` line.
+    /// Reads ffprobe's `codec_name,width,height,pix_fmt,avg_frame_rate` line,
+    /// the pixel format being optional.
     fn parse(line: &str) -> Option<Self> {
         let mut f = line.trim().split(',');
         let codec = f.next()?.to_string();
         let width = f.next()?.parse().ok()?;
         let height = f.next()?.parse().ok()?;
-        let fps = match f.next()?.split_once('/') {
+        let (pix_fmt, rate) = match (f.next()?, f.next()) {
+            (rate, None) => (None, rate),
+            (pix, Some(rate)) => (Some(pix.to_string()), rate),
+        };
+        let fps = match rate.split_once('/') {
             Some((n, d)) => {
                 n.parse::<f64>().ok()? / d.parse::<f64>().ok().filter(|d| *d > 0.0).unwrap_or(1.0)
             }
@@ -78,7 +156,12 @@ impl Picture {
         };
         // Some containers do not say; the common rate is the fair guess.
         let fps = if fps > 0.0 { fps } else { 30.0 };
-        Some(Self { codec, width, height, fps })
+        Some(Self { codec, width, height, fps, pix_fmt })
+    }
+
+    fn look(&self) -> Option<Look> {
+        let pix = self.pix_fmt.as_deref()?;
+        Some(Look { w: self.width as usize, h: self.height as usize, opaque: opaque(pix) })
     }
 
     fn worth_the_card(&self) -> bool {
@@ -121,7 +204,7 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Duration) -> Option<String> {
 fn probe(path: &str) -> Result<Option<Picture>, ()> {
     let mut cmd = Command::new(crate::ffmpeg::program("ffprobe"));
     cmd.args(["-v", "error", "-select_streams", "v:0"])
-        .args(["-show_entries", "stream=codec_name,width,height,avg_frame_rate", "-of", "csv=p=0"])
+        .args(["-show_entries", "stream=codec_name,width,height,pix_fmt,avg_frame_rate", "-of", "csv=p=0"])
         .arg(path);
     let text = run_limited(cmd, PROBE_LIMIT).ok_or(())?;
     Ok(text.lines().find_map(Picture::parse))
@@ -186,7 +269,13 @@ pub fn ask_ahead(paths: Vec<String>) {
     thread::spawn(move || {
         for (path, stamp) in fresh {
             let state = match probe(&path) {
-                Ok(picture) => State::Known(picture.is_some_and(|p| p.worth_the_card())),
+                Ok(picture) => {
+                    // Before the answer is known: `look` stops waiting at it.
+                    if let Some(l) = picture.as_ref().and_then(Picture::look) {
+                        LOOKS.lock().unwrap().insert(path.clone(), (stamp, l));
+                    }
+                    State::Known(picture.is_some_and(|p| p.worth_the_card()))
+                }
                 Err(()) => State::Failed(Instant::now()),
             };
             KNOWN.lock().unwrap().insert(path, Entry { stamp, state });
@@ -206,6 +295,35 @@ mod tests {
         assert_eq!(Picture::parse("h264,1920,1080,0/0").unwrap().fps, 30.0, "unknown rate");
         assert_eq!(Picture::parse(""), None);
         assert_eq!(Picture::parse("png,N/A,N/A,25/1"), None);
+    }
+
+    #[test]
+    fn the_pixel_format_tells_whether_there_is_alpha() {
+        let p = Picture::parse("h264,1920,1080,yuv420p,50/1\r").unwrap();
+        assert_eq!(p.fps, 50.0);
+        assert_eq!(p.look(), Some(Look { w: 1920, h: 1080, opaque: true }));
+        for opaque_one in ["yuvj422p", "nv12", "yuv422p10le", "rgb24", "gbrp", "p010le"] {
+            assert!(opaque(opaque_one), "{opaque_one}");
+        }
+        for with_alpha in
+            ["rgba", "bgra", "yuva420p", "yuva444p12le", "gbrap", "argb", "ya8", "pal8", "weird"]
+        {
+            assert!(!opaque(with_alpha), "{with_alpha}");
+        }
+        assert_eq!(Picture::parse("png,64,64,rgba,25/1").unwrap().look().map(|l| l.opaque), Some(false));
+        assert_eq!(Picture::parse("h264,1920,1080,25/1").unwrap().look(), None, "no format asked for");
+    }
+
+    #[test]
+    fn only_a_picture_that_fills_the_output_goes_nv12() {
+        let look = |w, h| Look { w, h, opaque: true };
+        assert!(look(1920, 1080).fills(1920, 1080));
+        assert!(look(1280, 720).fills(1920, 1080), "scaled up to fit exactly");
+        assert!(look(3840, 2160).fills(1280, 720));
+        assert!(!look(1440, 1080).fills(1920, 1080), "bars at the sides");
+        assert!(!look(720, 576).fills(1920, 1080));
+        assert!(!look(1920, 800).fills(1920, 1080), "bars above and below");
+        assert!(!look(0, 0).fills(1920, 1080));
     }
 
     #[test]
