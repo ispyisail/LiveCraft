@@ -632,7 +632,10 @@ fn the_automatic_codec_is_offered_and_saved() {
 /// or a division of it.
 #[test]
 fn an_output_picks_its_own_size_and_rate_in_the_settings() {
-    let mut h = desk(small_project());
+    let mut p = small_project();
+    // Sizes are offered up to the project's height, never above.
+    (p.out_w, p.out_h) = (1280, 720);
+    let mut h = desk(p);
     h.state_mut().settings_open = true;
     h.state_mut().settings_tab = 3;
     h.run_steps(3);
@@ -640,6 +643,8 @@ fn an_output_picks_its_own_size_and_rate_in_the_settings() {
     // The first recorder's combo boxes: profile, encoder, size, rate.
     h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(2).unwrap().click();
     h.run_steps(3);
+    assert_eq!(h.query_all_by_label("540p (960x540)").count(), 1);
+    assert_eq!(h.query_all_by_label("1080p (1920x1080)").count(), 0, "no upscaling offered");
     click(&mut h, "360p (640x360)");
     assert_eq!(project(&h).records[0].size, "360p");
     // The project is at 30 pictures a second: half and a third are offered.

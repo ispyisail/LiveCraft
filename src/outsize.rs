@@ -31,7 +31,7 @@ fn height_of(setting: &str) -> Option<usize> {
 /// multiple of 4 as the card packs rows in whole texels.
 pub fn size_for(project: (usize, usize), setting: &str) -> (usize, usize) {
     let (pw, ph) = project;
-    let Some(h) = height_of(setting).filter(|h| *h != ph && ph > 0) else { return project };
+    let Some(h) = height_of(setting).filter(|h| *h < ph) else { return project };
     let w = (h * pw + ph / 2) / ph;
     (((w + 2) / 4 * 4).max(4), h)
 }
@@ -139,8 +139,13 @@ mod tests {
         let hd = (1920, 1080);
         assert_eq!(size_for(hd, ""), hd);
         assert_eq!(size_for(hd, "1080p"), hd);
-        assert_eq!(size_for(hd, "2160p"), (3840, 2160));
-        assert_eq!(size_for(hd, "1440p"), (2560, 1440));
+        // Never larger than the project: a saved size above it, as after the
+        // project was made smaller, is the project's.
+        assert_eq!(size_for(hd, "2160p"), hd);
+        assert_eq!(size_for(hd, "1440p"), hd);
+        assert_eq!(size_for((1280, 720), "1080p"), (1280, 720));
+        assert_eq!(size_for((3840, 2160), "1440p"), (2560, 1440));
+        assert_eq!(Format::of((1280, 720, 30), "1080p", 1), Format { w: 1280, h: 720, fps: 30, every: 1 });
         assert_eq!(size_for(hd, "720p"), (1280, 720));
         assert_eq!(size_for(hd, "540p"), (960, 540));
         assert_eq!(size_for(hd, "480p"), (852, 480));
