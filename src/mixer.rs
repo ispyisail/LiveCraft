@@ -793,6 +793,7 @@ impl Engine {
             self.update_routes(&mut m, &c, refresh_all);
             self.feed_outputs(&mut m, &c, pace.stamp());
             self.finish_ended();
+            self.check_reconnects();
             if refresh_all {
                 self.update_thumbs(&mut m, &c);
             }

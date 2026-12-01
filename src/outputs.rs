@@ -6,8 +6,8 @@ use crate::engine::Engine;
 use crate::model::*;
 use crate::netvideo::{Net, NetOut};
 use crate::output::{Encoder, Spec, Target};
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -100,7 +100,171 @@ pub(crate) fn net_teardowns() -> &'static Teardowns {
     &T
 }
 
+/// Waits before the first, second and later restarts of a dropped stream.
+const BACKOFF: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10)];
+
+/// A restarted stream that held this long was a real connection: the next
+/// loss starts the waits again from the shortest.
+const STABLE: Duration = Duration::from_secs(30);
+
+/// A restarted stream still shows as reconnecting until it has held this long,
+/// as a publisher takes a moment to be refused.
+const SETTLE: Duration = Duration::from_secs(5);
+
+/// How long to wait before restart number `attempt` (the first is 1): 2 s,
+/// 5 s, 10 s, then 10 s for ever.
+pub(crate) fn backoff(attempt: u32) -> Duration {
+    BACKOFF[(attempt.max(1) as usize - 1).min(BACKOFF.len() - 1)]
+}
+
+/// What the operator sees of the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamState {
+    Off,
+    Streaming,
+    /// Wanted but not up: the number of the restart under way or waited for.
+    Reconnecting(u32),
+}
+
+impl StreamState {
+    /// The word the remote control API gives.
+    pub fn api_name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Streaming => "streaming",
+            Self::Reconnecting(_) => "reconnecting",
+        }
+    }
+
+    /// The elements of the API state: `streaming` stays True while wanted.
+    pub fn xml(self) -> String {
+        let wanted = if self == Self::Off { "False" } else { "True" };
+        let attempt = if let Self::Reconnecting(n) = self { n } else { 0 };
+        format!(
+            "<streaming>{wanted}</streaming><streamingState>{}</streamingState>\
+             <streamingAttempt>{attempt}</streamingAttempt>",
+            self.api_name()
+        )
+    }
+}
+
+/// One destination group of the stream: the shared encoder, or a destination
+/// with its own quality.
+#[derive(Default)]
+struct Slot {
+    /// Restarts since the stream last held; 0 while it runs on its first go.
+    attempt: u32,
+    /// When the next restart starts. `None` while it runs, or is being tried.
+    retry: Option<Instant>,
+    trying: bool,
+    /// When its encoder last started.
+    since: Option<Instant>,
+}
+
+impl Slot {
+    fn up(&self) -> bool {
+        self.retry.is_none() && !self.trying
+    }
+}
+
+/// Streaming as the operator wants it, apart from what is running: it is
+/// wanted from StartStreaming until StopStreaming, whatever the encoders do.
+///
+/// Locked after `streamers` where both are.
+#[derive(Default)]
+pub(crate) struct StreamWish {
+    wanted: bool,
+    slots: std::collections::BTreeMap<usize, Slot>,
+}
+
+impl StreamWish {
+    fn state(&self) -> StreamState {
+        if !self.wanted {
+            return StreamState::Off;
+        }
+        let down = |s: &Slot| !s.up() || (s.attempt > 0 && s.since.is_some_and(|t| t.elapsed() < SETTLE));
+        match self.slots.values().filter(|s| down(s)).map(|s| s.attempt.max(1)).max() {
+            Some(n) => StreamState::Reconnecting(n),
+            None => StreamState::Streaming,
+        }
+    }
+
+    /// Notes that the encoder of `slot` ended on its own, and when to start
+    /// again. Returns the number of the restart and the wait before it.
+    fn lost(&mut self, slot: usize, now: Instant) -> (u32, Duration) {
+        let s = self.slots.entry(slot).or_default();
+        let held = s.since.is_some_and(|t| now.duration_since(t) >= STABLE);
+        s.attempt = if held { 1 } else { s.attempt + 1 };
+        let wait = backoff(s.attempt);
+        s.retry = Some(now + wait);
+        s.trying = false;
+        s.since = None;
+        (s.attempt, wait)
+    }
+
+    /// The slots whose restart is due, marked as being tried.
+    fn due(&mut self, now: Instant) -> Vec<(usize, u32)> {
+        if !self.wanted {
+            return Vec::new();
+        }
+        let mut list = Vec::new();
+        for (n, s) in self.slots.iter_mut() {
+            if !s.trying && s.retry.is_some_and(|t| t <= now) {
+                s.trying = true;
+                s.retry = None;
+                list.push((*n, s.attempt));
+            }
+        }
+        list
+    }
+}
+
+/// Hides the stream keys in a text bound for the screen or a log, and what
+/// follows the application name in any stream address left in it.
+pub(crate) fn mask_keys(text: &str, keys: &[String]) -> String {
+    let masked =
+        keys.iter().filter(|k| !k.is_empty()).fold(text.to_string(), |e, k| e.replace(k.as_str(), "••••"));
+    masked
+        .split(' ')
+        .map(|word| {
+            let Some(i) = word.find("rtmp://").or_else(|| word.find("rtmps://")) else {
+                return word.to_string();
+            };
+            // scheme://host/app/key: the key is whatever follows the 4th slash.
+            match word[i..].match_indices('/').nth(3) {
+                Some((j, _)) if j + 1 < word[i..].len() => format!("{}••••", &word[..i + j + 1]),
+                _ => word.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One encoder of a stream, as `start_streaming` builds it.
+struct Group {
+    slot: usize,
+    label: String,
+    urls: Vec<String>,
+    codec: String,
+    kbps: u32,
+    audio_kbps: u32,
+}
+
 impl Engine {
+    /// The stream keys of the project, for hiding them.
+    pub(crate) fn stream_keys(&self) -> Vec<String> {
+        self.state.lock().unwrap().project.streams.iter().map(|d| d.key.trim().to_string()).collect()
+    }
+
+    pub fn stream_state(&self) -> StreamState {
+        let state = self.stream_wish.lock().unwrap().state();
+        // Encoders running with no wish, as when a test starts them by hand.
+        if state == StreamState::Off && !self.streamers.lock().unwrap().is_empty() {
+            return StreamState::Streaming;
+        }
+        state
+    }
+
     fn format(&self) -> (usize, usize, u32) {
         let s = self.state.lock().unwrap();
         (s.project.out_w, s.project.out_h, s.project.fps)
@@ -110,8 +274,10 @@ impl Engine {
         !self.recorders.lock().unwrap().is_empty()
     }
 
+    /// Streaming is on from the start until the operator stops it, also while
+    /// a dropped stream waits to reconnect.
     pub fn is_streaming(&self) -> bool {
-        !self.streamers.lock().unwrap().is_empty()
+        self.stream_state() != StreamState::Off
     }
 
     pub fn is_multi(&self) -> bool {
@@ -217,12 +383,10 @@ impl Engine {
         self.ending.lock().unwrap().list.iter().for_each(|e| visit(&e.encoder));
     }
 
-    /// Destinations sharing destination 1's quality go through one encoder.
-    pub fn start_streaming(&self) -> Result<usize, String> {
-        if self.is_streaming() {
-            return Ok(0);
-        }
-        let (w, h, fps) = self.format();
+    /// The encoders the stream needs: destinations sharing destination 1's
+    /// quality go through one, each other through its own. Also how many
+    /// destinations are ticked.
+    fn stream_groups(&self) -> Result<(Vec<Group>, usize), String> {
         let cfgs = self.state.lock().unwrap().project.streams.clone();
         let address = |c: &StreamCfg| {
             let base = c.url.trim().trim_end_matches('/');
@@ -236,22 +400,48 @@ impl Engine {
         };
         let shared: Vec<String> =
             ready.iter().enumerate().filter(|(n, c)| *n == 0 || c.shared).map(|(_, c)| address(c)).collect();
-        let count = ready.len();
-        let spec = |label: String, urls: Vec<String>, c: &StreamCfg| Spec {
+        let group = |slot: usize, label: String, urls: Vec<String>, c: &StreamCfg| Group {
+            slot,
             label,
-            target: Target::Rtmp(urls),
+            urls,
             codec: c.codec.clone(),
+            kbps: c.kbps,
+            audio_kbps: c.audio_kbps,
+        };
+        let label = t!("outputs.streaming_shared", count = shared.len());
+        let mut groups = vec![group(0, label, shared, lead)];
+        for (n, c) in ready.iter().enumerate().filter(|(n, c)| *n > 0 && !c.shared) {
+            groups.push(group(n, t!("outputs.streaming_n", n = n + 1), vec![address(c)], c));
+        }
+        Ok((groups, ready.len()))
+    }
+
+    /// A fresh encoder for one group, started as for a normal start.
+    fn start_group(&self, g: &Group) -> Result<Encoder, String> {
+        let (w, h, fps) = self.format();
+        let mut enc = Encoder::start(Spec {
+            label: g.label.clone(),
+            target: Target::Rtmp(g.urls.clone()),
+            codec: g.codec.clone(),
             w,
             h,
             fps,
-            kbps: c.kbps,
-            audio_kbps: c.audio_kbps,
+            kbps: g.kbps,
+            audio_kbps: g.audio_kbps,
             audio: AudioPick::MASTER,
-        };
-        let label = t!("outputs.streaming_shared", count = shared.len());
-        let mut started = vec![Encoder::start(spec(label, shared, lead))?];
-        for (n, c) in ready.iter().enumerate().filter(|(n, c)| *n > 0 && !c.shared) {
-            match Encoder::start(spec(t!("outputs.streaming_n", n = n + 1), vec![address(c)], c)) {
+        })?;
+        enc.slot = g.slot;
+        Ok(enc)
+    }
+
+    pub fn start_streaming(&self) -> Result<usize, String> {
+        if self.is_streaming() {
+            return Ok(0);
+        }
+        let (groups, count) = self.stream_groups()?;
+        let mut started: Vec<Encoder> = Vec::new();
+        for g in &groups {
+            match self.start_group(g) {
                 Ok(e) => started.push(e),
                 Err(e) => {
                     finish_later(started, Duration::from_secs(3));
@@ -259,15 +449,74 @@ impl Engine {
                 }
             }
         }
-        *self.streamers.lock().unwrap() = started;
-        *self.stream_started.lock().unwrap() = Some(Instant::now());
+        let now = Instant::now();
+        let mut list = self.streamers.lock().unwrap();
+        let mut wish = self.stream_wish.lock().unwrap();
+        wish.wanted = true;
+        wish.slots = groups.iter().map(|g| (g.slot, Slot { since: Some(now), ..Slot::default() })).collect();
+        drop(wish);
+        *list = started;
+        drop(list);
+        *self.stream_started.lock().unwrap() = Some(now);
         Ok(count)
     }
 
+    /// Only the operator ends a stream that is wanted: this also cancels any
+    /// restart waiting or under way.
     pub fn stop_streaming(&self) {
-        let list = std::mem::take(&mut *self.streamers.lock().unwrap());
+        let mut list = self.streamers.lock().unwrap();
+        *self.stream_wish.lock().unwrap() = StreamWish::default();
+        let list = std::mem::take(&mut *list);
         *self.stream_started.lock().unwrap() = None;
         finish_later(list, Duration::from_secs(5));
+    }
+
+    /// Starts the restarts that are due, each on a thread of its own: an
+    /// encoder takes a moment to start, and the mixer must not wait for it.
+    pub(crate) fn check_reconnects(self: &Arc<Self>) {
+        let due = self.stream_wish.lock().unwrap().due(Instant::now());
+        for (slot, attempt) in due {
+            let engine = self.clone();
+            thread::spawn(move || engine.reconnect(slot, attempt));
+        }
+    }
+
+    fn reconnect(&self, slot: usize, attempt: u32) {
+        eprintln!("stream: reconnecting, attempt {attempt}");
+        let opened = self.stream_groups().and_then(|(groups, _)| {
+            let g = groups.into_iter().find(|g| g.slot == slot);
+            g.ok_or_else(|| "its destination is no longer set".to_string()).and_then(|g| self.start_group(&g))
+        });
+        let mut list = self.streamers.lock().unwrap();
+        let mut wish = self.stream_wish.lock().unwrap();
+        // Stopped while it started: the new encoder goes with the rest.
+        if !wish.wanted {
+            drop((wish, list));
+            if let Ok(enc) = opened {
+                finish_later(vec![enc], Duration::from_secs(3));
+            }
+            return;
+        }
+        match opened {
+            Ok(enc) => {
+                if let Some(s) = wish.slots.get_mut(&slot) {
+                    s.trying = false;
+                    s.since = Some(Instant::now());
+                }
+                list.push(enc);
+            }
+            Err(e) => {
+                let (n, wait) = wish.lost(slot, Instant::now());
+                drop((wish, list));
+                let line = mask_keys(&e, &self.stream_keys());
+                eprintln!(
+                    "stream: attempt {attempt} failed: {line}; next in {}s (attempt {n})",
+                    wait.as_secs()
+                );
+                *self.output_error.lock().unwrap() =
+                    Some(t!("outputs.stream_reconnecting", reason = line, secs = wait.as_secs(), n = n));
+            }
+        }
     }
 
     /// One file per live input, with the chosen sound. Returns how many.
@@ -442,6 +691,7 @@ impl Engine {
     /// For closing the program: waits for files to be complete.
     pub fn shutdown(&self) {
         // Streams and network senders stop at once, as when stopped by hand.
+        *self.stream_wish.lock().unwrap() = StreamWish::default();
         let mut streams = std::mem::take(&mut *self.streamers.lock().unwrap());
         streams.extend(std::mem::take(&mut *self.srt.lock().unwrap()).into_iter().map(|(_, e)| e));
         let mut jobs = finish_all(streams, Duration::from_secs(15));
@@ -477,6 +727,20 @@ impl Engine {
         }
     }
 
+    /// A stream encoder ended on its own. While the stream is wanted, a restart
+    /// is scheduled; returns what to tell the operator.
+    fn stream_lost(&self, slot: usize, reason: &str) -> String {
+        let reason = mask_keys(reason, &self.stream_keys());
+        let mut wish = self.stream_wish.lock().unwrap();
+        if !wish.wanted {
+            return t!("outputs.streaming_stopped", reason = reason);
+        }
+        let (n, wait) = wish.lost(slot, Instant::now());
+        drop(wish);
+        eprintln!("stream: lost ({reason}); reconnecting in {}s (attempt {n})", wait.as_secs());
+        t!("outputs.stream_reconnecting", reason = reason, secs = wait.as_secs(), n = n)
+    }
+
     pub(crate) fn check_outputs(&self) {
         let mut problem = None;
         for (slot, recording) in [(&self.recorders, true), (&self.streamers, false)] {
@@ -496,7 +760,7 @@ impl Engine {
                 problem = Some(if recording {
                     t!("outputs.recording_stopped", reason = reason)
                 } else {
-                    t!("outputs.streaming_stopped", reason = reason)
+                    self.stream_lost(enc.slot, &reason)
                 });
                 finish_later(vec![enc], Duration::from_secs(2));
             }
@@ -555,5 +819,273 @@ mod tests {
         engine.shutdown();
         let waited = handed.elapsed();
         assert!(waited >= patience - Duration::from_millis(300), "closing waited only {waited:?} for it");
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+
+    #[test]
+    fn restarts_wait_2_then_5_then_10_seconds_for_ever() {
+        let secs: Vec<u64> = (1..=6).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(secs, [2, 5, 10, 10, 10, 10]);
+        assert_eq!(backoff(0), backoff(1), "no restart numbered 0");
+        assert_eq!(backoff(u32::MAX).as_secs(), 10);
+    }
+
+    fn wished(slots: usize) -> StreamWish {
+        let mut w = StreamWish { wanted: true, ..Default::default() };
+        for n in 0..slots {
+            w.slots.insert(n, Slot { since: Some(Instant::now()), ..Slot::default() });
+        }
+        w
+    }
+
+    #[test]
+    fn a_lost_stream_is_retried_on_the_schedule_until_it_holds() {
+        let mut w = wished(1);
+        assert_eq!(w.state(), StreamState::Streaming);
+        let t0 = Instant::now();
+        let (n, wait) = w.lost(0, t0);
+        assert_eq!((n, wait.as_secs()), (1, 2));
+        assert_eq!(w.state(), StreamState::Reconnecting(1));
+        assert!(w.due(t0 + Duration::from_millis(1900)).is_empty(), "not before the wait is over");
+        assert_eq!(w.due(t0 + Duration::from_secs(2)), [(0, 1)]);
+        assert!(w.due(t0 + Duration::from_secs(60)).is_empty(), "being tried, not tried twice");
+        assert_eq!(w.state(), StreamState::Reconnecting(1));
+        // The attempt starts an encoder that dies at once: the next wait is longer.
+        w.slots.get_mut(&0).unwrap().trying = false;
+        w.slots.get_mut(&0).unwrap().since = Some(t0 + Duration::from_secs(2));
+        let (n, wait) = w.lost(0, t0 + Duration::from_secs(3));
+        assert_eq!((n, wait.as_secs()), (2, 5));
+        let (n, wait) = w.lost(0, t0 + Duration::from_secs(9));
+        assert_eq!((n, wait.as_secs()), (3, 10));
+        let (n, wait) = w.lost(0, t0 + Duration::from_secs(20));
+        assert_eq!((n, wait.as_secs()), (4, 10));
+    }
+
+    #[test]
+    fn a_connection_that_held_starts_the_waits_again() {
+        let mut w = wished(1);
+        let t0 = Instant::now();
+        w.slots.get_mut(&0).unwrap().attempt = 5;
+        w.slots.get_mut(&0).unwrap().since = Some(t0);
+        let (n, wait) = w.lost(0, t0 + STABLE);
+        assert_eq!((n, wait.as_secs()), (1, 2));
+        w.slots.get_mut(&0).unwrap().since = Some(t0);
+        let (n, _) = w.lost(0, t0 + STABLE - Duration::from_secs(1));
+        assert_eq!(n, 2, "not held long enough");
+    }
+
+    #[test]
+    fn stopping_clears_the_wish_and_nothing_is_due() {
+        let mut w = wished(2);
+        let t0 = Instant::now();
+        w.lost(1, t0);
+        assert_eq!(w.state(), StreamState::Reconnecting(1));
+        w = StreamWish::default();
+        assert_eq!(w.state(), StreamState::Off);
+        assert!(w.due(t0 + Duration::from_secs(99)).is_empty());
+    }
+
+    #[test]
+    fn one_group_down_is_enough_to_show_reconnecting() {
+        let mut w = wished(2);
+        w.lost(1, Instant::now());
+        assert_eq!(w.state(), StreamState::Reconnecting(1));
+    }
+
+    #[test]
+    fn the_api_keeps_streaming_true_while_wanted() {
+        assert_eq!(
+            StreamState::Reconnecting(3).xml(),
+            "<streaming>True</streaming><streamingState>reconnecting</streamingState>\
+             <streamingAttempt>3</streamingAttempt>"
+        );
+        assert!(
+            StreamState::Streaming.xml().starts_with("<streaming>True</streaming><streamingState>streaming<")
+        );
+        assert!(StreamState::Off.xml().starts_with("<streaming>False</streaming><streamingState>off<"));
+    }
+
+    #[test]
+    fn keys_and_addresses_are_hidden_in_what_is_logged() {
+        let keys = vec!["sekrit".to_string(), String::new()];
+        let said = mask_keys("tcp://x failed for sekrit", &keys);
+        assert_eq!(said, "tcp://x failed for ••••");
+        let said = mask_keys("rtmp://live.example.com/app/abc123?token=9: Connection refused", &[]);
+        assert!(!said.contains("abc123") && said.contains("rtmp://live.example.com/app/"), "{said}");
+        let plain = "rtmp://127.0.0.1:1935/live";
+        assert_eq!(mask_keys(plain, &[]), plain, "no key in it");
+    }
+
+    #[test]
+    fn the_xml_state_of_an_engine_follows_the_wish() {
+        let engine = Engine::start(Project::blank());
+        assert!(
+            engine.xml_state().contains("<streaming>False</streaming><streamingState>off</streamingState>")
+        );
+        engine.stream_wish.lock().unwrap().wanted = true;
+        engine
+            .stream_wish
+            .lock()
+            .unwrap()
+            .slots
+            .insert(0, Slot { attempt: 2, trying: true, ..Slot::default() });
+        let x = engine.xml_state();
+        assert!(
+            x.contains("<streaming>True</streaming><streamingState>reconnecting</streamingState>"),
+            "{x}"
+        );
+        assert!(x.contains("<streamingAttempt>2</streamingAttempt>"));
+        engine.stop_streaming();
+        assert!(!engine.is_streaming());
+        engine.shutdown();
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// A receiver for one publisher, as a streaming service would be.
+    fn receiver(port: u16, out: &std::path::Path) -> Child {
+        Command::new("ffmpeg")
+            .args(["-y", "-v", "warning", "-listen", "1", "-i"])
+            .arg(format!("rtmp://127.0.0.1:{port}/live/test"))
+            .args(["-c", "copy", "-flush_packets", "1", "-f", "flv"])
+            .arg(out)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("ffmpeg on the path")
+    }
+
+    /// What is known of a stream that has not arrived, for the failure message.
+    fn report(engine: &Engine, file: &std::path::Path) -> String {
+        let fed: Vec<(u64, u64)> = {
+            let list = engine.streamers.lock().unwrap();
+            list.iter()
+                .map(|e| (e.sent.load(Ordering::Relaxed), e.audio_sent.load(Ordering::Relaxed)))
+                .collect()
+        };
+        let error = engine.output_error.lock().unwrap().clone();
+        let ticks = engine.stats.ticks_per_sec.load(Ordering::Relaxed);
+        format!("{} bytes, {:?}, {error:?}, {ticks} ticks/s, fed {fed:?}", size(file), engine.stream_state())
+    }
+
+    fn size(p: &std::path::Path) -> u64 {
+        std::fs::metadata(p).map_or(0, |m| m.len())
+    }
+
+    fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> Option<Duration> {
+        let t = Instant::now();
+        while t.elapsed() < limit {
+            if done() {
+                return Some(t.elapsed());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    fn streaming_engine(port: u16) -> Arc<Engine> {
+        let engine = Engine::start(Project::blank());
+        let cfg = StreamCfg {
+            enabled: true,
+            url: format!("rtmp://127.0.0.1:{port}/live"),
+            key: "test".into(),
+            kbps: 1000,
+            ..StreamCfg::default()
+        };
+        engine.state.lock().unwrap().project.streams[0] = cfg;
+        engine
+    }
+
+    /// The receiver is killed and comes back 5 s later: the stream is
+    /// published again by itself, and stays wanted throughout.
+    #[test]
+    fn a_dropped_stream_republishes_when_the_receiver_returns() {
+        let dir = std::env::temp_dir().join(format!("livecraft-reconnect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (first, second) = (dir.join("first.flv"), dir.join("second.flv"));
+        let port = free_port();
+        let mut rx = receiver(port, &first);
+        let engine = streaming_engine(port);
+        thread::sleep(Duration::from_millis(500));
+        engine.start_streaming().expect("starts");
+        let got = wait_for(Duration::from_secs(20), || size(&first) > 20_000);
+        assert!(got.is_some(), "never published: {}", report(&engine, &first));
+        assert_eq!(engine.stream_state(), StreamState::Streaming);
+
+        rx.kill().unwrap();
+        let _ = rx.wait();
+        let killed = Instant::now();
+        let mut seen_reconnecting = false;
+        let mut always_wanted = true;
+        while killed.elapsed() < Duration::from_secs(5) {
+            always_wanted &= engine.is_streaming();
+            seen_reconnecting |= matches!(engine.stream_state(), StreamState::Reconnecting(_));
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(seen_reconnecting, "never showed reconnecting");
+        assert!(engine.xml_state().contains("<streaming>True</streaming><streamingState>reconnecting"));
+        let mut rx2 = receiver(port, &second);
+        let took = wait_for(Duration::from_secs(40), || {
+            always_wanted &= engine.is_streaming();
+            size(&second) > 20_000
+        });
+        let took = took.expect("not republished within 40 s");
+        eprintln!("republished {:.1} s after the receiver returned", took.as_secs_f64());
+        assert!(took < Duration::from_secs(12), "took {took:?}");
+        assert!(always_wanted, "streaming was not wanted at some point");
+        assert!(
+            wait_for(Duration::from_secs(10), || engine.stream_state() == StreamState::Streaming).is_some()
+        );
+        engine.stop_streaming();
+        assert_eq!(engine.stream_state(), StreamState::Off);
+        engine.shutdown();
+        let _ = rx2.kill();
+        let _ = rx2.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stopping_during_a_reconnect_cancels_it() {
+        let dir = std::env::temp_dir().join(format!("livecraft-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (first, second) = (dir.join("first.flv"), dir.join("second.flv"));
+        let port = free_port();
+        let mut rx = receiver(port, &first);
+        let engine = streaming_engine(port);
+        thread::sleep(Duration::from_millis(500));
+        engine.start_streaming().expect("starts");
+        let got = wait_for(Duration::from_secs(20), || size(&first) > 20_000);
+        assert!(got.is_some(), "never published: {}", report(&engine, &first));
+        rx.kill().unwrap();
+        let _ = rx.wait();
+        assert!(
+            wait_for(Duration::from_secs(10), || matches!(
+                engine.stream_state(),
+                StreamState::Reconnecting(_)
+            ))
+            .is_some()
+        );
+        engine.stop_streaming();
+        assert_eq!(engine.stream_state(), StreamState::Off);
+        assert!(!engine.is_streaming());
+        assert!(!engine.xml_state().contains("<streaming>True"));
+        // A receiver is back well within the longest wait: nothing comes.
+        let mut rx2 = receiver(port, &second);
+        thread::sleep(Duration::from_secs(9));
+        assert_eq!(size(&second), 0, "it published after being stopped");
+        assert!(engine.streamers.lock().unwrap().is_empty());
+        assert_eq!(engine.stream_state(), StreamState::Off);
+        engine.shutdown();
+        let _ = rx2.kill();
+        let _ = rx2.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

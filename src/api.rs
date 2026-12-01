@@ -303,7 +303,7 @@ impl Engine {
             "<recording>{}</recording><external>False</external><streaming>{}</streaming>\
              <playList>{}</playList><multiCorder>{}</multiCorder>",
             flag(self.is_recording()),
-            flag(self.is_streaming()),
+            self.stream_state().xml(),
             flag(s.playlist_on),
             flag(self.is_multi()),
         ));

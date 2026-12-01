@@ -228,7 +228,8 @@ impl App {
             let rec = *self.engine.record_started.lock().unwrap();
             let stream = *self.engine.stream_started.lock().unwrap();
             let recording = self.engine.is_recording();
-            let streaming = self.engine.is_streaming();
+            let stream_state = self.engine.stream_state();
+            let streaming = stream_state != crate::outputs::StreamState::Off;
             let multi = self.engine.is_multi();
             let timed = |name: &str, since: Option<Instant>| match since {
                 Some(t) => {
@@ -263,7 +264,11 @@ impl App {
             if m {
                 self.windows_on[2] = !self.windows_on[2];
             }
-            let (g, m) = gear_button(ui, &timed(t!("bars.stream"), stream), streaming);
+            let stream_name = match stream_state {
+                crate::outputs::StreamState::Reconnecting(n) => t!("bars.stream_reconnecting", n = n),
+                _ => timed(t!("bars.stream"), stream),
+            };
+            let (g, m) = gear_button(ui, &stream_name, streaming);
             if g {
                 self.open_settings(4);
             }
@@ -333,7 +338,7 @@ impl App {
             // Stream keys never reach the screen, even inside an error.
             let keys: Vec<String> =
                 self.with(|s| s.project.streams.iter().map(|d| d.key.trim().to_string()).collect());
-            let shown = keys.iter().filter(|k| !k.is_empty()).fold(err, |e, k| e.replace(k, "••••"));
+            let shown = crate::outputs::mask_keys(&err, &keys);
             self.message = Some((shown, Instant::now()));
         }
         let (h, w, fps) = self.with(|s| (s.project.out_h, s.project.out_w, s.project.fps));
@@ -366,6 +371,10 @@ impl App {
                 ui.add_space(8.0);
                 let said = RichText::new(t!("bars.session_not_saved")).size(11.0).color(ORANGE);
                 ui.label(said).on_hover_text(t!("bars.session_not_saved_tip"));
+            }
+            if let crate::outputs::StreamState::Reconnecting(n) = self.engine.stream_state() {
+                ui.add_space(16.0);
+                ui.label(RichText::new(t!("bars.stream_reconnecting", n = n)).size(11.0).color(ORANGE));
             }
             if let Some((msg, at)) = &self.message
                 && at.elapsed() < Duration::from_secs(12)

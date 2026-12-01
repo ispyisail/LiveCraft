@@ -100,6 +100,8 @@ pub struct Engine {
     pub plugins: PluginHost,
     pub recorders: Mutex<Vec<Encoder>>,
     pub streamers: Mutex<Vec<Encoder>>,
+    /// Whether streaming is wanted, and the restarts waiting for a dropped stream.
+    pub(crate) stream_wish: Mutex<crate::outputs::StreamWish>,
     /// Recordings stopped, fed until they reach their end.
     pub(crate) ending: Mutex<Endings>,
     pub multi: Mutex<Vec<(u64, Encoder)>>,
@@ -145,6 +147,7 @@ impl Engine {
             plugins: PluginHost::default(),
             recorders: Mutex::new(Vec::new()),
             streamers: Mutex::new(Vec::new()),
+            stream_wish: Mutex::new(Default::default()),
             ending: Mutex::new(Endings::default()),
             multi: Mutex::new(Vec::new()),
             srt: Mutex::new(Vec::new()),

@@ -822,6 +822,8 @@ outputs.recording_warning = Recording: {warning}
 outputs.streaming_warning = Streaming: {warning}
 outputs.recording_stopped = Recording stopped: {reason}
 outputs.streaming_stopped = Streaming stopped: {reason}
+outputs.stream_reconnecting = Streaming lost: {reason}. Reconnecting in {secs} s (attempt {n})
+bars.stream_reconnecting = Reconnecting… (attempt {n})
 outputs.multi_failed = Multi-record: {reason}
 outputs.srt_stopped = SRT stopped: {reason}
 

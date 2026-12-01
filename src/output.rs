@@ -50,6 +50,9 @@ pub struct Encoder {
     fps: u32,
     channels: usize,
     pub label: String,
+    /// Which destination group of a stream this encoder carries, so that a
+    /// restart brings back that group alone.
+    pub slot: usize,
     pub codec: String,
     pub pick: AudioPick,
     pub dropped: AtomicU64,
@@ -508,6 +511,7 @@ impl Encoder {
             fps: s.fps,
             channels,
             label: s.label,
+            slot: 0,
             codec: s.codec,
             pick: s.audio,
             dropped: AtomicU64::new(0),
@@ -768,6 +772,10 @@ mod tests {
         let urls = ["rtmp://a/live/k1".to_string(), "rtmp://b/live/k|2".to_string()];
         let list = tee_list(&urls);
         assert_eq!(list.matches("[f=flv").count(), 2);
+        // One dead destination must not take the others down: every slave
+        // carries onfail=ignore, and the options sit inside the brackets.
+        assert_eq!(list.matches("onfail=ignore").count(), 2);
+        assert!(list.starts_with("[f=flv:onfail=ignore:flvflags=no_duration_filesize]rtmp://a/live/k1|["));
         assert!(list.contains("k\\|2"));
     }
 
@@ -810,6 +818,7 @@ mod tests {
             fps: 30,
             channels: 2,
             label: String::new(),
+            slot: 0,
             codec: String::new(),
             pick: AudioPick::MASTER,
             dropped: AtomicU64::new(0),
