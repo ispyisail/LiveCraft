@@ -42,6 +42,9 @@ pub struct Spec {
     pub h: usize,
     pub fps: u32,
     pub kbps: u32,
+    /// A recording may ask for a picture quality (0 to 100) instead of `kbps`.
+    /// Only a file takes it: a stream keeps its constant bitrate.
+    pub quality: Option<u32>,
     pub audio_kbps: u32,
     pub audio: AudioPick,
 }
@@ -278,9 +281,14 @@ fn add_quality(cmd: &mut Command, s: &Spec, nv12_in: bool) {
     let live = matches!(s.target, Target::Srt(_) | Target::Growing(_));
     let usage = if matches!(s.target, Target::File { .. }) { Use::Recording } else { Use::Stream };
     let audio = ["-c:a", "aac", "-b:a", &format!("{}k", s.audio_kbps.max(32))].map(String::from);
+    // Only a file may ask for a quality; a stream is always at its bitrate.
+    let quality = if usage == Use::Recording { s.quality } else { None };
     // The encoders of the card take NV12, and are set for what the output
     // is for: a constant rate for a stream, room to spend for a file.
-    if let Some(video) = hwenc::video_args(&s.codec, usage, kbps) {
+    let card = quality
+        .and_then(|q| hwenc::quality_args(&s.codec, q))
+        .or_else(|| hwenc::video_args(&s.codec, usage, kbps));
+    if let Some(video) = card {
         let tags = if nv12_in { &BT709_NV12 } else { &BT709 };
         cmd.args(["-c:v", &s.codec, "-pix_fmt", "nv12"])
             .args(tags)
@@ -303,9 +311,13 @@ fn add_quality(cmd: &mut Command, s: &Spec, nv12_in: bool) {
         }
         _ => {}
     }
-    cmd.args(["-b:v", &format!("{kbps}k"), "-maxrate", &format!("{kbps}k")])
-        .args(["-bufsize", &format!("{}k", kbps * 2)])
-        .args(audio);
+    match quality.and_then(|q| hwenc::software_crf(&s.codec, q)) {
+        Some(crf) => cmd.args(["-crf", &crf.to_string()]),
+        None => cmd
+            .args(["-b:v", &format!("{kbps}k"), "-maxrate", &format!("{kbps}k")])
+            .args(["-bufsize", &format!("{}k", kbps * 2)]),
+    };
+    cmd.args(audio);
 }
 
 /// Buses are separate mixes, not surround: each stereo pair gets its own track.
@@ -861,6 +873,7 @@ mod tests {
             h: 1080,
             fps: 30,
             kbps: 25000,
+            quality: None,
             audio_kbps: 192,
             audio: AudioPick::MASTER,
         };
@@ -947,6 +960,7 @@ mod tests {
             h: 1080,
             fps: 50,
             kbps: 6000,
+            quality: None,
             audio_kbps: 160,
             audio: AudioPick::MASTER,
         };
@@ -961,6 +975,90 @@ mod tests {
 
     fn file() -> Target {
         Target::File { path: "out.mp4".into(), split_minutes: 0 }
+    }
+
+    fn with_quality(codec: &str, target: Target, quality: Option<u32>) -> Vec<String> {
+        let spec = Spec {
+            label: String::new(),
+            target,
+            codec: codec.into(),
+            w: 1920,
+            h: 1080,
+            fps: 50,
+            kbps: 6000,
+            quality,
+            audio_kbps: 160,
+            audio: AudioPick::MASTER,
+        };
+        let mut cmd = Command::new("ffmpeg");
+        add_quality(&mut cmd, &spec, true);
+        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    fn absent(args: &[String], flag: &str) -> bool {
+        !args.iter().any(|x| x == flag)
+    }
+
+    #[test]
+    fn only_a_recording_takes_a_quality_and_streams_keep_their_bitrate() {
+        let x = with_quality("libx264", file(), Some(70));
+        assert!(has(&x, ["-crf", "20"]) && has(&x, ["-preset", "veryfast"]), "{x:?}");
+        assert!(absent(&x, "-b:v") && absent(&x, "-maxrate") && absent(&x, "-bufsize"), "{x:?}");
+        let n = with_quality("h264_nvenc", file(), Some(70));
+        assert!(has(&n, ["-cq", "25"]) && has(&n, ["-b:v", "0"]) && absent(&n, "-maxrate"), "{n:?}");
+        // Without a quality, a file is at its bitrate as before.
+        let b = with_quality("libx264", file(), None);
+        assert!(has(&b, ["-b:v", "6000k"]) && has(&b, ["-maxrate", "6000k"]) && absent(&b, "-crf"), "{b:?}");
+        // Streams never take one, whatever the Spec says.
+        let s = with_quality("libx264", rtmp(), Some(70));
+        assert!(has(&s, ["-b:v", "6000k"]) && absent(&s, "-crf"), "{s:?}");
+        let s = with_quality("h264_nvenc", rtmp(), Some(70));
+        assert!(has(&s, ["-rc", "cbr"]) && has(&s, ["-b:v", "6000k"]) && absent(&s, "-cq"), "{s:?}");
+        // A replay buffer is a stream for this purpose too.
+        let r = with_quality("libx264", Target::Growing("replay.ts".into()), Some(70));
+        assert!(has(&r, ["-b:v", "6000k"]) && absent(&r, "-crf"), "{r:?}");
+        // An encoder with no quality control keeps its bitrate.
+        let v = with_quality("libsvtav1", file(), Some(70));
+        assert!(has(&v, ["-b:v", "6000k"]) && absent(&v, "-crf"), "{v:?}");
+    }
+
+    /// Needs ffmpeg: a short real libx264 encode at quality 70, with the
+    /// arguments a recording uses, read back with ffprobe.
+    #[test]
+    fn a_quality_recording_really_encodes_with_libx264() {
+        if crate::ffmpeg::located().is_none() {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("livecraft-quality-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("clip.mp4");
+        let spec = Spec {
+            label: String::new(),
+            target: Target::File { path: out.to_string_lossy().into_owned(), split_minutes: 0 },
+            codec: "libx264".into(),
+            w: 1920,
+            h: 1080,
+            fps: 50,
+            kbps: 8000,
+            quality: Some(70),
+            audio_kbps: 160,
+            audio: AudioPick::MASTER,
+        };
+        let mut cmd = crate::sources::ffmpeg();
+        cmd.args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=50:d=2"]);
+        add_quality(&mut cmd, &spec, false);
+        let done = cmd.arg(&out).output().expect("ffmpeg starts");
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        let mut probe = Command::new(crate::ffmpeg::program("ffprobe"));
+        probe
+            .args(["-v", "error", "-select_streams", "v:0", "-count_frames"])
+            .args(["-show_entries", "stream=codec_name,profile,width,height,pix_fmt,nb_read_frames"])
+            .args(["-of", "csv=p=0"])
+            .arg(&out);
+        let said = String::from_utf8_lossy(&probe.output().unwrap().stdout).trim().to_string();
+        assert_eq!(said, "h264,High,1920,1080,yuv420p,100");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1037,6 +1135,7 @@ mod tests {
             h: 180,
             fps: 25,
             kbps: 1000,
+            quality: None,
             audio_kbps: 64,
             audio: AudioPick::MASTER,
         };

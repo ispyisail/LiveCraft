@@ -615,8 +615,18 @@ fn replay_marks(dir: &str) -> Result<(), String> {
     let path = format!("{dir}/ralenti-pertes.ts");
     let target = Target::Growing(path.clone());
     let (label, codec, audio) = ("Ralenti".to_string(), "libx264".to_string(), AudioPick::MASTER);
-    let encoder =
-        Encoder::start(Spec { label, target, codec, w, h, fps, kbps: 4000, audio_kbps: 128, audio })?;
+    let encoder = Encoder::start(Spec {
+        label,
+        target,
+        codec,
+        w,
+        h,
+        fps,
+        kbps: 4000,
+        quality: None,
+        audio_kbps: 128,
+        audio,
+    })?;
     let mut r = ReplayState::default();
     r.speed = 0.5;
     r.begin(vec![Camera { input: 0, name: "Pertes".into(), path, encoder }]);
@@ -695,8 +705,18 @@ fn stopped_recording(dir: &str) -> Result<String, String> {
     let (w, h, fps) = (320, 180, 30);
     let target = Target::File { path: format!("{dir}/arret.mp4"), split_minutes: 0 };
     let (label, codec, audio) = ("Arrêt".to_string(), "libx264".to_string(), AudioPick::MASTER);
-    let encoder =
-        Encoder::start(Spec { label, target, codec, w, h, fps, kbps: 2000, audio_kbps: 128, audio })?;
+    let encoder = Encoder::start(Spec {
+        label,
+        target,
+        codec,
+        w,
+        h,
+        fps,
+        kbps: 2000,
+        quality: None,
+        audio_kbps: 128,
+        audio,
+    })?;
     let block = vec![0i16; 2 * 960];
     let (block_ns, frame_ns) = (clock::NS / 50, clock::NS / fps as u64);
     // Two pictures' time: a mixer this late was seen on a busy machine.
