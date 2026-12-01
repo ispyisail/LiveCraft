@@ -443,7 +443,7 @@ fn size_and_rate(
         };
         let picked = egui::ComboBox::from_id_salt((&salt, "size")).selected_text(shown).show_ui(ui, |ui| {
             ui.selectable_value(size, String::new(), t!("settings.size_project", w = pw, h = ph));
-            for height in crate::outsize::HEIGHTS {
+            for height in crate::outsize::HEIGHTS.into_iter().filter(|h| *h < ph) {
                 let (w, h) = crate::outsize::size_for((pw, ph), &crate::outsize::setting(height));
                 ui.selectable_value(
                     size,
