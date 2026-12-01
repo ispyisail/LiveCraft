@@ -89,6 +89,10 @@ pub enum Kind {
     Camera {
         device: String,
         ptz_host: String,
+        /// The video mode to open the device in, `1920x1080@25`; empty is
+        /// automatic, matched to the show's size and rate.
+        #[serde(default)]
+        mode: String,
     },
     Network {
         url: String,

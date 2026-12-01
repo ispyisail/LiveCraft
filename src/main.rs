@@ -10,6 +10,7 @@ mod browser;
 mod call;
 mod calltest;
 mod canvas;
+mod capture_mode;
 mod clap;
 mod clock;
 mod decode;

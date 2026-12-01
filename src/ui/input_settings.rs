@@ -487,8 +487,9 @@ impl App {
                 ui.text_edit_singleline(url);
                 ui.checkbox(alpha, t!("input_settings.transparent_background"));
             }
-            Kind::Camera { device, ptz_host } => {
+            Kind::Camera { device, ptz_host, mode } => {
                 device_combo(ui, t!("input_settings.camera"), device, &cams);
+                camera_mode_combo(ui, device, mode, rt.as_ref().and_then(|r| r.note()));
                 ui.horizontal(|ui| {
                     ui.label(t!("input_settings.ptz_address"));
                     ui.text_edit_singleline(ptz_host);
@@ -1134,4 +1135,35 @@ fn call_editor(ui: &mut egui::Ui, token: &mut String, address: &mut String, lan:
         ui.text_edit_singleline(address)
             .on_hover_text(t!("input_settings.call.address_tip", port = crate::api::HTTP_PORT));
     });
+}
+
+/// The video modes the device listed, or automatic. The list is read in the
+/// background the first time, so the window never waits for the device.
+fn camera_mode_combo(ui: &mut egui::Ui, device: &str, mode: &mut String, note: Option<String>) {
+    let modes = crate::capture_mode::cached(device);
+    if modes.is_none() {
+        crate::capture_mode::read_in_background(device);
+    }
+    ui.horizontal(|ui| {
+        ui.label(t!("input_settings.camera_mode"));
+        let shown =
+            if mode.is_empty() { t!("input_settings.camera_mode_auto").to_string() } else { mode.clone() };
+        egui::ComboBox::from_id_salt("camera-mode").selected_text(shown).show_ui(ui, |ui| {
+            ui.selectable_value(mode, String::new(), t!("input_settings.camera_mode_auto"));
+            let listed = modes.as_deref().map(crate::capture_mode::labels).unwrap_or_default();
+            for label in &listed {
+                ui.selectable_value(mode, label.clone(), label);
+            }
+            if !mode.is_empty() && !listed.contains(mode) {
+                let current = mode.clone();
+                ui.selectable_value(mode, current.clone(), current);
+            }
+            if modes.is_none() {
+                ui.label(RichText::new(t!("input_settings.camera_mode_reading")).color(DIM));
+            }
+        });
+    });
+    if let Some(note) = note {
+        ui.label(RichText::new(note).small().color(DIM));
+    }
 }
