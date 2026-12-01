@@ -751,17 +751,33 @@ mod tests {
         let engine = Engine::start(project);
         let first = engine.start_recording(&dir.to_string_lossy()).expect("recording starts");
         thread::sleep(Duration::from_secs(6));
+        // What LiveCraft handed to each encoder: pushes taken into its queue
+        // and those refused for a full one. Both count the pictures its loop
+        // gave it, whatever the encoder's speed.
+        let handed: Vec<u64> = engine
+            .recorders
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.sent.load(Ordering::Relaxed) + e.dropped.load(Ordering::Relaxed))
+            .collect();
         engine.shutdown();
         let second = first.replace("-1.mp4", "-2.mp4");
         let (full, small) = (probe(&first), probe(&second));
         assert_eq!((full.0, full.1, full.2.as_str()), (1920, 1080, "50/1"), "{full:?}");
         assert_eq!((small.0, small.1, small.2.as_str()), (1280, 720, "25/1"), "{small:?}");
-        // About twice the pictures at twice the rate: not the file stretched.
-        // The 1080p50 x264 file may fall short on a loaded machine (the
-        // encoder, not the dropping), so the lower bound is loose.
-        let ratio = full.3 as f64 / small.3 as f64;
-        assert!((1.3..2.1).contains(&ratio), "{} and {} pictures", full.3, small.3);
-        assert!(small.3 >= 25 * 4, "{} pictures in about 6 s at 25", small.3);
+        // Dropping evenly: of the ticks fed, the 25 fps output took every
+        // second one. The two counts are read a moment apart, so a tick or
+        // two may fall between them.
+        assert_eq!(handed.len(), 2);
+        assert!(handed[0] >= 50 * 4, "{} pictures handed in about 6 s at 50", handed[0]);
+        let ratio = handed[0] as f64 / handed[1] as f64;
+        assert!((1.95..2.05).contains(&ratio), "handed {} and {}", handed[0], handed[1]);
+        // Load-proof: both files have pictures, and the 25 fps one is no
+        // longer than what it was handed, give or take the second of repeats
+        // that fills a stall. Not the encoder's speed.
+        assert!(full.3 > 0 && small.3 > 0, "{} and {} pictures in the files", full.3, small.3);
+        assert!(small.3 <= handed[1] + 25, "{} pictures in the file, {} handed", small.3, handed[1]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
