@@ -19,6 +19,7 @@ fn older_files_keep_opening() {
     for input in p["inputs"].as_array_mut().unwrap() {
         let i = input.as_object_mut().unwrap();
         i.remove("auto_pause");
+        i.remove("deinterlace");
         let audio = i["audio"].as_object_mut().unwrap();
         audio.remove("delay_ms");
         audio.remove("plugins");
@@ -32,6 +33,32 @@ fn older_files_keep_opening() {
     assert!(back.hardware_decoding, "the card helps unless someone turned it off");
     assert_eq!(back.ndi_out, NetOutCfg::default(), "les sorties réseau restent éteintes");
     assert!(!back.omt_out.enabled);
+    assert!(
+        back.inputs.iter().all(|i| i.deinterlace == Deinterlace::Auto),
+        "a camera is looked at by default"
+    );
+}
+
+#[test]
+fn deinterlacing_is_saved_and_only_sources_that_have_it_offer_it() {
+    let json = r#"{"inputs":[{"id":1,"name":"Cam","kind":{"Camera":{"device":"x","ptz_host":""}},"deinterlace":"On"}]}"#;
+    let p: Project = serde_json::from_str(json).unwrap();
+    assert_eq!(p.inputs[0].deinterlace, Deinterlace::On);
+    let back: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    assert_eq!(back.inputs[0].deinterlace, Deinterlace::On);
+    let kind = Kind::Camera { device: "x".into(), ptz_host: String::new() };
+    let before = Input::new(1, "A", kind);
+    assert_eq!(before.deinterlace, Deinterlace::Auto);
+    let mut after = before.clone();
+    after.deinterlace = Deinterlace::Off;
+    // An editor writes it back.
+    let mut current = before.clone();
+    current.merge_changes(&before, after);
+    assert_eq!(current.deinterlace, Deinterlace::Off);
+    assert!(before.kind.can_deinterlace());
+    for k in [Kind::Bars, Kind::Screen, Kind::Clock, Kind::Ndi { source: String::new() }] {
+        assert!(!k.can_deinterlace(), "{k:?}");
+    }
 }
 
 #[test]

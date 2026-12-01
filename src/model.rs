@@ -357,6 +357,11 @@ impl Kind {
         }
     }
 
+    /// Sources whose own ffmpeg can deinterlace the picture, see `Deinterlace`.
+    pub fn can_deinterlace(&self) -> bool {
+        matches!(self, Kind::Camera { .. } | Kind::Network { .. } | Kind::Video { .. } | Kind::List { .. })
+    }
+
     /// Live pictures worth keeping as separate recordings.
     pub fn is_recordable(&self) -> bool {
         matches!(
@@ -675,6 +680,34 @@ pub enum GoAction {
     },
 }
 
+/// Whether a camera, stream or file shown with interlaced pictures (two
+/// fields in each frame, as in 1080i50) is deinterlaced: without it moving
+/// edges show combs. Applies to the inputs that have a decoder of their own.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Deinterlace {
+    /// When the source is interlaced: from what the file or the stream says,
+    /// or, for a camera that says nothing, from what its pictures look like.
+    /// A progressive source is left as it is.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl Deinterlace {
+    pub fn all() -> [Deinterlace; 3] {
+        [Deinterlace::Auto, Deinterlace::On, Deinterlace::Off]
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Deinterlace::Auto => t!("model.deinterlace.auto").into(),
+            Deinterlace::On => t!("model.deinterlace.on").into(),
+            Deinterlace::Off => t!("model.deinterlace.off").into(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
 pub enum ClickAction {
     #[default]
@@ -763,6 +796,8 @@ pub struct Input {
     pub effects: Vec<Effect>,
     pub layers: Vec<Layer>,
     pub mirror: bool,
+    /// Whether the input's picture is deinterlaced: see `Deinterlace`.
+    pub deinterlace: Deinterlace,
     /// Index into the project's categories; none shows only under View All.
     pub category: Option<usize>,
     pub compact: bool,
@@ -801,6 +836,7 @@ impl Input {
             effects,
             layers,
             mirror,
+            deinterlace,
             category,
             compact,
             go,
@@ -826,6 +862,7 @@ impl Input {
             effects: Vec::new(),
             layers: Vec::new(),
             mirror: false,
+            deinterlace: Deinterlace::Auto,
             category: None,
             compact: false,
             go: GoAction::QuickPlay,

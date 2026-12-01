@@ -13,6 +13,7 @@ mod canvas;
 mod clap;
 mod clock;
 mod decode;
+mod deinterlace;
 mod delay;
 mod delaytest;
 mod desk;
