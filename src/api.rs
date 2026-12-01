@@ -5,6 +5,7 @@
 use crate::engine::Engine;
 use crate::functions::Args;
 use crate::model::*;
+use crate::output::Encoder;
 use crate::titles::{Stroke, StrokeShape};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -237,9 +238,34 @@ pub fn base64_decode(s: &str) -> Vec<u8> {
     out
 }
 
+/// `<outputs>` lists, for each running output, how many of its pictures were
+/// refused for lack of room. Read-only: the counters are plain atomics.
+fn outputs_xml(list: &[(&str, u64)]) -> String {
+    let mut x = String::from("<outputs>");
+    for (kind, dropped) in list {
+        x.push_str(&format!("<output type=\"{kind}\" dropped=\"{dropped}\"/>"));
+    }
+    x.push_str("</outputs>");
+    x
+}
+
 impl Engine {
+    /// Pictures refused by each running output, by kind. Each list is locked
+    /// on its own and let go before the state is read.
+    fn output_drops(&self) -> Vec<(&'static str, u64)> {
+        let count = |e: &Encoder| e.dropped.load(Ordering::Relaxed);
+        let mut v = Vec::new();
+        v.extend(self.recorders.lock().unwrap().iter().map(|e| ("recording", count(e))));
+        v.extend(self.streamers.lock().unwrap().iter().map(|e| ("streaming", count(e))));
+        v.extend(self.multi.lock().unwrap().iter().map(|(_, e)| ("multiCorder", count(e))));
+        v.extend(self.srt.lock().unwrap().iter().map(|(_, e)| ("srt", count(e))));
+        v.extend(self.replay.lock().unwrap().cams.iter().map(|c| ("replay", count(&c.encoder))));
+        v
+    }
+
     /// The whole state as XML, in the published shape.
     pub fn xml_state(&self) -> String {
+        let outputs = self.output_drops();
         let s = self.state.lock().unwrap();
         let p = &s.project;
         let number =
@@ -307,6 +333,8 @@ impl Engine {
             flag(s.playlist_on),
             flag(self.is_multi()),
         ));
+        x.push_str(&format!("<stats lateTicks=\"{}\"/>", self.stats.late_ticks.load(Ordering::Relaxed)));
+        x.push_str(&outputs_xml(&outputs));
         x.push_str("</vmix>");
         x
     }
@@ -759,6 +787,21 @@ a('TelestratorStroke',[s.value,c.value.slice(1),z.value,l.map(x=>x[0].toFixed(4)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The counters show in the answer to `/api`, read-only: late ticks for
+    /// the program, and pictures refused per output.
+    #[test]
+    fn overload_counters_show_in_the_state() {
+        let engine = Engine::start(Project::blank());
+        engine.stats.late_ticks.store(7, Ordering::Relaxed);
+        let (_, _, body) = engine.desk_answer("/api", "");
+        assert!(body.contains("<stats lateTicks=\"7\"/>"), "{body}");
+        assert!(body.contains("<outputs></outputs>"), "no output running: {body}");
+        assert_eq!(
+            outputs_xml(&[("recording", 3), ("streaming", 0)]),
+            "<outputs><output type=\"recording\" dropped=\"3\"/><output type=\"streaming\" dropped=\"0\"/></outputs>"
+        );
+    }
 
     #[test]
     fn foreign_web_pages_are_turned_away() {
