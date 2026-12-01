@@ -319,9 +319,15 @@ pub fn start_tests() {
 }
 
 fn test_encoder(encoder: &str) -> Test {
+    try_encoder(&["-c:v".to_string(), encoder.to_string()])
+}
+
+/// Encodes a tenth of a second of a small picture with `encoder_args` (the
+/// `-c:v` and what goes with it) to nowhere, and says how it went.
+pub(crate) fn try_encoder(encoder_args: &[String]) -> Test {
     let mut cmd = crate::sources::ffmpeg();
-    cmd.args(["-v", "error", "-f", "lavfi", "-i", "color=black:s=256x256:d=0.1", "-frames:v", "1", "-c:v"])
-        .arg(encoder)
+    cmd.args(["-v", "error", "-f", "lavfi", "-i", "color=black:s=256x256:d=0.1", "-frames:v", "1"])
+        .args(encoder_args)
         .args(["-f", "null", "-"]);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     let Ok(mut child) = cmd.spawn() else { return Test::Failed(String::new()) };

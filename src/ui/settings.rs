@@ -254,6 +254,7 @@ impl App {
     fn codec_combo(&self, ui: &mut egui::Ui, salt: &str, codec: &mut String) {
         let list = self.encoders.lock().unwrap().clone();
         egui::ComboBox::from_id_salt(salt).selected_text(codec_label(codec)).show_ui(ui, |ui| {
+            ui.selectable_value(codec, crate::hwenc::AUTO.to_string(), codec_label(crate::hwenc::AUTO));
             for e in &list {
                 ui.selectable_value(codec, e.clone(), codec_label(e));
             }

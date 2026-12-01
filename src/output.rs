@@ -5,6 +5,7 @@
 
 use crate::clock::{self, FrameLine, SampleLine};
 use crate::frame::Frame;
+use crate::hwenc::{self, Use};
 use crate::model::AudioPick;
 use crate::nv12::{self, Nv12};
 use crate::platform::end_process_tree;
@@ -19,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[derive(Clone)]
 pub enum Target {
     /// `split_minutes` above 0 rolls to a new numbered file.
     File {
@@ -31,6 +33,7 @@ pub enum Target {
     Growing(String),
 }
 
+#[derive(Clone)]
 pub struct Spec {
     pub label: String,
     pub target: Target,
@@ -68,6 +71,7 @@ pub struct Encoder {
     fps: u32,
     channels: usize,
     pub label: String,
+    /// The encoder that runs, "automatic" resolved.
     pub codec: String,
     pub pick: AudioPick,
     pub dropped: AtomicU64,
@@ -93,7 +97,20 @@ pub struct Encoder {
     /// Where the latest sound sent ends on the clock. Sending holds it, so
     /// that a stop sees everything sent before it.
     sound_until: Mutex<u64>,
+    /// How to start this output again without its hardware encoder, which is
+    /// kept only for one that has such an encoder.
+    retry: Option<Spec>,
+    /// ffmpeg said its hardware encoder could not start.
+    hardware_fault: Arc<AtomicBool>,
+    /// ffmpeg's messages are all read: its last words are in `log`.
+    log_done: Arc<AtomicBool>,
+    began_at: Instant,
 }
+
+/// How soon after starting an output its hardware encoder may still be found
+/// at fault: a later end is the destination's, or a driver that went away
+/// with the file half written, which starting over would overwrite.
+const FALLBACK_WINDOW: Duration = Duration::from_secs(20);
 
 /// Pictures and sound frames added at the end of a file, and where its
 /// picture and sound ended before, in seconds. A stopped file is fed both up
@@ -203,6 +220,19 @@ const BT709: [&str; 8] = [
     "bt709",
 ];
 
+/// `BT709` for pictures that already are NV12 made as BT.709 on the card and
+/// go to an encoder that takes NV12: nothing to convert, only to say what they are.
+const BT709_NV12: [&str; 8] = [
+    "-vf",
+    "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+    BT709[2],
+    BT709[3],
+    BT709[4],
+    BT709[5],
+    BT709[6],
+    BT709[7],
+];
+
 /// Whether the encoder belongs to a recording profile for editing.
 fn is_editing(codec: &str) -> bool {
     matches!(codec, "prores_ks" | "dnxhd" | "magicyuv")
@@ -233,18 +263,33 @@ fn add_editing(cmd: &mut Command, codec: &str) -> bool {
     true
 }
 
-fn add_quality(cmd: &mut Command, s: &Spec, low_latency: bool) {
+/// `nv12_in`: the pipe carries NV12, so a hardware encoder gets it as it is.
+fn add_quality(cmd: &mut Command, s: &Spec, nv12_in: bool) {
     if add_editing(cmd, &s.codec) {
         return;
     }
     let kbps = s.kbps.max(100);
     let keyframes = (s.fps * 2).to_string();
+    let live = matches!(s.target, Target::Srt(_) | Target::Growing(_));
+    let usage = if matches!(s.target, Target::File { .. }) { Use::Recording } else { Use::Stream };
+    let audio = ["-c:a", "aac", "-b:a", &format!("{}k", s.audio_kbps.max(32))].map(String::from);
+    // The encoders of the card take NV12, and are set for what the output
+    // is for: a constant rate for a stream, room to spend for a file.
+    if let Some(video) = hwenc::video_args(&s.codec, usage, kbps) {
+        let tags = if nv12_in { &BT709_NV12 } else { &BT709 };
+        cmd.args(["-c:v", &s.codec, "-pix_fmt", "nv12"])
+            .args(tags)
+            .args(["-g", &keyframes])
+            .args(video)
+            .args(audio);
+        return;
+    }
     // Delivery pictures are HD: converted and tagged as BT.709, as editing ones are.
     cmd.args(["-c:v", &s.codec, "-pix_fmt", "yuv420p"]).args(BT709).args(["-g", &keyframes]);
     match s.codec.as_str() {
         "libx264" | "libx265" => {
             cmd.args(["-preset", "veryfast"]);
-            if low_latency {
+            if live {
                 cmd.args(["-tune", "zerolatency"]);
             }
         }
@@ -255,7 +300,7 @@ fn add_quality(cmd: &mut Command, s: &Spec, low_latency: bool) {
     }
     cmd.args(["-b:v", &format!("{kbps}k"), "-maxrate", &format!("{kbps}k")])
         .args(["-bufsize", &format!("{}k", kbps * 2)])
-        .args(["-c:a", "aac", "-b:a", &format!("{}k", s.audio_kbps.max(32))]);
+        .args(audio);
 }
 
 /// Buses are separate mixes, not surround: each stereo pair gets its own track.
@@ -340,7 +385,11 @@ impl Encoder {
         Self::start_as(s, nv12)
     }
 
-    fn start_as(s: Spec, nv12: bool) -> Result<Self, String> {
+    fn start_as(mut s: Spec, nv12: bool) -> Result<Self, String> {
+        // "Automatic" becomes the card's encoder or libx264 here, once, so
+        // that everything below, and what is shown, names the one that runs.
+        s.codec = hwenc::resolve(&s.codec);
+        let retry = hwenc::is_hardware(&s.codec).then(|| s.clone());
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let tracks = s.audio.count.max(1) as usize;
@@ -361,8 +410,7 @@ impl Encoder {
             .args(["-r", &s.fps.to_string(), "-i", "pipe:0"])
             .args(["-map", "1:v"])
             .args(audio_maps(tracks));
-        let live = matches!(s.target, Target::Srt(_) | Target::Growing(_));
-        add_quality(&mut cmd, &s, live);
+        add_quality(&mut cmd, &s, nv12);
         match &s.target {
             Target::File { path, split_minutes } => {
                 add_file_target(&mut cmd, path, *split_minutes, is_editing(&s.codec))
@@ -392,11 +440,20 @@ impl Encoder {
         let failed = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(String::new()));
         let warning = Arc::new(Mutex::new(None));
+        let hardware_fault = Arc::new(AtomicBool::new(false));
+        let log_done = Arc::new(AtomicBool::new(false));
         if let Some(err) = child.stderr.take() {
-            let (sink, warn) = (log.clone(), warning.clone());
+            let (sink, warn, fault, done) =
+                (log.clone(), warning.clone(), hardware_fault.clone(), log_done.clone());
+            let hardware = retry.is_some();
             thread::spawn(move || {
                 let mut found_cause = false;
                 for line in BufReader::new(err).lines().map_while(Result::ok) {
+                    // The first line that names the fault is the one to show.
+                    if hardware && hwenc::is_encoder_fault(&line) && !fault.swap(true, Ordering::Relaxed) {
+                        found_cause = true;
+                        *sink.lock().unwrap() = line.clone();
+                    }
                     // One tee destination dropping out leaves the others running.
                     if line.contains("Slave") && line.to_lowercase().contains("fail") {
                         *warn.lock().unwrap() = Some(t!("output.destination_not_responding").to_string());
@@ -408,6 +465,7 @@ impl Encoder {
                         *sink.lock().unwrap() = line;
                     }
                 }
+                done.store(true, Ordering::Release);
             });
         }
 
@@ -564,6 +622,10 @@ impl Encoder {
             began,
             end,
             sound_until: Mutex::new(0),
+            retry,
+            hardware_fault,
+            log_done,
+            began_at: Instant::now(),
         })
     }
 
@@ -665,6 +727,33 @@ impl Encoder {
         (exited || self.failed.load(Ordering::Relaxed)).then(|| self.log.lock().unwrap().clone())
     }
 
+    /// What to start in place of this output, which has ended, if its hardware
+    /// encoder is why: the same output with libx264, and the reason. Only soon
+    /// after the start, and once: what it gives uses no hardware encoder, so
+    /// it is not asked for again. Also tells "automatic" to leave that encoder
+    /// alone for a while.
+    pub fn fallback(&self) -> Option<(Spec, String)> {
+        let spec = self.retry.as_ref()?;
+        self.failure()?;
+        // Its last words may still be on their way from the pipe.
+        for _ in 0..20 {
+            if self.log_done.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let reason = self.failure()?;
+        let early = self.began_at.elapsed() < FALLBACK_WINDOW;
+        // An early end that blames neither the encoder nor the destination is
+        // taken for the encoder: it did not get as far as saying what failed.
+        let fault = self.hardware_fault.load(Ordering::Relaxed) || !hwenc::blames_destination(&reason);
+        if !early || !fault {
+            return None;
+        }
+        hwenc::rest(&spec.codec);
+        Some((Spec { codec: hwenc::SOFTWARE.into(), ..spec.clone() }, reason))
+    }
+
     /// Something went wrong without stopping this output.
     pub fn take_warning(&self) -> Option<String> {
         self.warning.lock().unwrap().take()
@@ -749,7 +838,7 @@ mod tests {
             audio: AudioPick::MASTER,
         };
         let mut cmd = Command::new("ffmpeg");
-        add_quality(&mut cmd, &spec, false);
+        add_quality(&mut cmd, &spec, true);
         add_file_target(&mut cmd, path, split, is_editing(codec));
         cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
     }
@@ -811,7 +900,7 @@ mod tests {
 
     #[test]
     fn delivery_codecs_convert_and_tag_as_bt709() {
-        for codec in ["libx264", "h264_nvenc", "libx265", "libsvtav1"] {
+        for codec in ["libx264", "hevc_nvenc", "libx265", "libsvtav1"] {
             let a = arguments(codec, "out.mp4", 0);
             assert!(has(&a, ["-pix_fmt", "yuv420p"]), "{codec}: {a:?}");
             assert!(has(&a, [BT709[0], BT709[1]]), "{codec}: {a:?}");
@@ -820,6 +909,131 @@ mod tests {
             }
             assert_eq!(a.iter().filter(|x| *x == "-vf").count(), 1, "one filter chain: {a:?}");
         }
+    }
+
+    fn quality_for(codec: &str, target: Target, nv12_in: bool) -> Vec<String> {
+        let spec = Spec {
+            label: String::new(),
+            target,
+            codec: codec.into(),
+            w: 1920,
+            h: 1080,
+            fps: 50,
+            kbps: 6000,
+            audio_kbps: 160,
+            audio: AudioPick::MASTER,
+        };
+        let mut cmd = Command::new("ffmpeg");
+        add_quality(&mut cmd, &spec, nv12_in);
+        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    fn rtmp() -> Target {
+        Target::Rtmp(vec!["rtmp://a/live/k".into()])
+    }
+
+    fn file() -> Target {
+        Target::File { path: "out.mp4".into(), split_minutes: 0 }
+    }
+
+    #[test]
+    fn a_card_encoder_gets_nv12_untouched_and_tagged_as_bt709() {
+        for codec in ["h264_nvenc", "h264_amf", "h264_qsv"] {
+            let a = quality_for(codec, rtmp(), true);
+            assert!(has(&a, ["-c:v", codec]) && has(&a, ["-pix_fmt", "nv12"]), "{codec}: {a:?}");
+            assert!(has(&a, ["-vf", BT709_NV12[1]]), "only said, not converted: {a:?}");
+            assert!(!a.iter().any(|x| x.contains("scale=")), "{a:?}");
+            for pair in [["-colorspace", "bt709"], ["-color_primaries", "bt709"], ["-color_trc", "bt709"]] {
+                assert!(has(&a, pair), "{codec}: {pair:?} in {a:?}");
+            }
+            // Two seconds between keyframes, and sound as for any other.
+            assert!(has(&a, ["-g", "100"]) && has(&a, ["-c:a", "aac"]) && has(&a, ["-b:a", "160k"]), "{a:?}");
+            assert_eq!(a.iter().filter(|x| *x == "-vf").count(), 1, "one filter chain: {a:?}");
+        }
+    }
+
+    #[test]
+    fn a_card_encoder_fed_rgba_converts_with_the_bt709_matrix() {
+        let a = quality_for("h264_nvenc", rtmp(), false);
+        assert!(has(&a, ["-pix_fmt", "nv12"]) && has(&a, [BT709[0], BT709[1]]), "{a:?}");
+    }
+
+    #[test]
+    fn each_output_kind_sets_its_card_encoder_for_what_it_is_for() {
+        let s = quality_for("h264_nvenc", rtmp(), true);
+        assert!(
+            has(&s, ["-rc", "cbr"]) && has(&s, ["-tune", "ll"]) && has(&s, ["-bufsize", "6000k"]),
+            "{s:?}"
+        );
+        let f = quality_for("h264_nvenc", file(), true);
+        assert!(
+            has(&f, ["-rc", "vbr"]) && has(&f, ["-maxrate", "9000k"]) && has(&f, ["-bufsize", "12000k"]),
+            "{f:?}"
+        );
+        // The local growing file and SRT are live as well.
+        let g = quality_for("h264_nvenc", Target::Growing("a.ts".into()), true);
+        assert!(has(&g, ["-rc", "cbr"]), "{g:?}");
+        let amf = quality_for("h264_amf", rtmp(), true);
+        assert!(has(&amf, ["-usage", "lowlatency"]) && has(&amf, ["-rc", "cbr"]), "{amf:?}");
+        let qsv = quality_for("h264_qsv", file(), true);
+        assert!(has(&qsv, ["-preset", "medium"]) && has(&qsv, ["-b:v", "6000k"]), "{qsv:?}");
+    }
+
+    #[test]
+    fn software_encoders_keep_their_arguments_whatever_feeds_them() {
+        for nv12_in in [true, false] {
+            let a = quality_for("libx264", rtmp(), nv12_in);
+            assert!(has(&a, ["-preset", "veryfast"]) && has(&a, ["-pix_fmt", "yuv420p"]), "{a:?}");
+            assert!(has(&a, ["-bufsize", "12000k"]) && !a.iter().any(|x| x == "-tune"), "{a:?}");
+            let srt = quality_for("libx264", Target::Srt("srt://x".into()), nv12_in);
+            assert!(has(&srt, ["-tune", "zerolatency"]), "{srt:?}");
+        }
+    }
+
+    /// A card encoder that is not there ends the output at once, as one with
+    /// no card or no session left does: it is started again with libx264, only
+    /// once, and the card encoder is left alone for a while.
+    #[test]
+    fn an_output_whose_card_encoder_cannot_start_falls_back_to_software_once() {
+        if crate::ffmpeg::located().is_none() {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("livecraft-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.mp4").to_string_lossy().into_owned();
+        let spec = Spec {
+            label: "Recording 1".into(),
+            target: Target::File { path, split_minutes: 0 },
+            codec: "nothing_nvenc".into(),
+            w: 320,
+            h: 180,
+            fps: 25,
+            kbps: 1000,
+            audio_kbps: 64,
+            audio: AudioPick::MASTER,
+        };
+        let enc = Encoder::start(spec).unwrap();
+        assert_eq!(enc.codec, "nothing_nvenc", "a chosen encoder is not replaced at the start");
+        assert!(enc.fallback().is_none(), "still running: nothing to fall back from");
+        let frame = Arc::new(Frame::new(320, 180));
+        let until = Instant::now() + Duration::from_secs(20);
+        while enc.failure().is_none() && Instant::now() < until {
+            enc.push_audio(vec![0; 4800 * 2], clock::now());
+            enc.push_video(frame.clone(), clock::now());
+            thread::sleep(Duration::from_millis(40));
+        }
+        let (again, reason) = enc.fallback().expect("it ended soon after the start, by its encoder");
+        assert_eq!(again.codec, "libx264");
+        assert_eq!(again.label, "Recording 1");
+        assert!(reason.to_lowercase().contains("nothing_nvenc"), "{reason}");
+        // The software one never asks for the card, so this cannot loop.
+        let second = Encoder::start(again).unwrap();
+        assert_eq!(second.codec, "libx264");
+        assert!(second.fallback().is_none());
+        second.finish(Duration::from_secs(1));
+        enc.finish(Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -908,6 +1122,10 @@ mod tests {
             began: Arc::new(AtomicU64::new(0)),
             end: Arc::new(End::new()),
             sound_until: Mutex::new(0),
+            retry: None,
+            hardware_fault: Arc::default(),
+            log_done: Arc::default(),
+            began_at: Instant::now(),
         }
     }
 
