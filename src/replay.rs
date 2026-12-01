@@ -281,6 +281,7 @@ impl Engine {
                 h,
                 fps,
                 kbps: 20_000,
+                quality: None,
                 audio_kbps: 128,
                 audio: AudioPick::MASTER,
             });

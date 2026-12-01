@@ -50,36 +50,110 @@ pub fn is_hardware(codec: &str) -> bool {
 /// encoders that `is_tuned`. Bitrate is the average asked for: a stream
 /// holds it constant, a file lets the encoder spend more on hard moments.
 pub fn video_args(codec: &str, usage: Use, kbps: u32) -> Option<Vec<String>> {
-    let k = kbps.max(100);
-    let (avg, peak, buffer) = match usage {
-        Use::Stream => (k, k, k),
-        Use::Recording => (k, k + k / 2, k * 2),
+    hardware(codec, usage, Rate::Kbps(kbps))
+}
+
+/// The arguments of a recording that asks for a picture quality (0 to 100,
+/// see `quality_scale`) instead of a bitrate, for the card's encoders that
+/// have a constant quality control. None for the others, which keep their
+/// bitrate.
+pub fn quality_args(codec: &str, quality: u32) -> Option<Vec<String>> {
+    hardware(codec, Use::Recording, Rate::Quality(quality.min(100)))
+}
+
+/// How an encoder is held to a size: an average bitrate, or a quality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rate {
+    Kbps(u32),
+    Quality(u32),
+}
+
+/// Whether a recording at this codec can be set by quality. "Automatic" always
+/// can: it picks one of the encoders that can.
+pub fn has_quality(codec: &str) -> bool {
+    codec == AUTO || software_crf(codec, 0).is_some() || quality_args(codec, 0).is_some()
+}
+
+/// The constant rate factor of x264 and x265 for a recording at `quality`.
+/// None for other software encoders, which keep their bitrate.
+pub fn software_crf(codec: &str, quality: u32) -> Option<u32> {
+    match codec {
+        "libx264" => Some(quality_scale(quality, 40)),
+        "libx265" => Some(quality_scale(quality, 42)),
+        _ => None,
+    }
+}
+
+/// The quality slider on an encoder's own scale: `worst` at 0, and 28 finer
+/// at 100, so that 70 is 20 below `worst`. That is CRF 20 for x264 (`worst`
+/// 40), and a CQ or QP of 25 for the card encoders (`worst` 45). Measured on
+/// a 1080p50 test clip, CRF 20 and CQ 25 both score a higher PSNR than 8 Mb/s
+/// at a similar or larger size, and CQ 21 was three times the size of 8 Mb/s,
+/// hence the coarser card scale.
+fn quality_scale(quality: u32, worst: u32) -> u32 {
+    worst - (quality.min(100) * 28 + 50) / 100
+}
+
+/// The card's encoder arguments for `rate`. A bitrate is the average asked
+/// for: a stream holds it constant, a file lets the encoder spend more on hard
+/// moments. A quality sets no bitrate caps, and uses the encoder's own
+/// constant quality control instead.
+fn hardware(codec: &str, usage: Use, rate: Rate) -> Option<Vec<String>> {
+    let quality = match rate {
+        Rate::Quality(q) => Some(q),
+        Rate::Kbps(_) => None,
     };
-    let rate = |extra: &[&str]| -> Vec<String> {
+    let caps: Vec<String> = match rate {
+        Rate::Kbps(kbps) => {
+            let k = kbps.max(100);
+            let (peak, buffer) = match usage {
+                Use::Stream => (k, k),
+                Use::Recording => (k + k / 2, k * 2),
+            };
+            ["-b:v", &format!("{k}k"), "-maxrate", &format!("{peak}k"), "-bufsize", &format!("{buffer}k")]
+                .map(String::from)
+                .into()
+        }
+        Rate::Quality(_) => Vec::new(),
+    };
+    let build = |extra: &[&str], control: Vec<String>| -> Vec<String> {
         let mut v: Vec<String> = ["-profile:v", "high"].map(String::from).into();
         v.extend(extra.iter().map(|s| s.to_string()));
-        v.extend(
-            ["-b:v", &format!("{avg}k"), "-maxrate", &format!("{peak}k"), "-bufsize", &format!("{buffer}k")]
-                .map(String::from),
-        );
+        v.extend(control);
         v
     };
+    // NVENC's constant quality is a CQ, AMF's and Quick Sync's a QP or
+    // global quality, all on the same 0 to 51 scale as CRF.
+    let card = |worst: u32| quality.map(|q| quality_scale(q, worst).to_string());
     Some(match (codec, usage) {
         // p4 is the middle of NVENC's presets: its picture is as good as
         // veryfast x264 at the same bitrate for about a fifth of a core.
         ("h264_nvenc", Use::Stream) => {
-            rate(&["-preset", "p4", "-tune", "ll", "-rc", "cbr", "-bf", "0", "-spatial-aq", "1"])
+            build(&["-preset", "p4", "-tune", "ll", "-rc", "cbr", "-bf", "0", "-spatial-aq", "1"], caps)
         }
         ("h264_nvenc", Use::Recording) => {
-            rate(&["-preset", "p4", "-tune", "hq", "-rc", "vbr", "-bf", "2", "-spatial-aq", "1"])
+            let extra = ["-preset", "p4", "-tune", "hq", "-rc", "vbr", "-bf", "2", "-spatial-aq", "1"];
+            match card(45) {
+                Some(cq) => build(&extra, vec!["-cq".into(), cq, "-b:v".into(), "0".into()]),
+                None => build(&extra, caps),
+            }
         }
-        ("h264_amf", Use::Stream) => rate(&["-usage", "lowlatency", "-quality", "balanced", "-rc", "cbr"]),
-        ("h264_amf", Use::Recording) => {
-            rate(&["-usage", "transcoding", "-quality", "balanced", "-rc", "vbr_peak"])
+        ("h264_amf", Use::Stream) => {
+            build(&["-usage", "lowlatency", "-quality", "balanced", "-rc", "cbr"], caps)
         }
+        ("h264_amf", Use::Recording) => match card(45) {
+            Some(qp) => build(
+                &["-usage", "transcoding", "-quality", "balanced", "-rc", "cqp"],
+                vec!["-qp_i".into(), qp.clone(), "-qp_p".into(), qp],
+            ),
+            None => build(&["-usage", "transcoding", "-quality", "balanced", "-rc", "vbr_peak"], caps),
+        },
         // Quick Sync keeps a constant rate when maximum and average agree.
-        ("h264_qsv", Use::Stream) => rate(&["-preset", "veryfast", "-bf", "0"]),
-        ("h264_qsv", Use::Recording) => rate(&["-preset", "medium", "-bf", "2"]),
+        ("h264_qsv", Use::Stream) => build(&["-preset", "veryfast", "-bf", "0"], caps),
+        ("h264_qsv", Use::Recording) => match card(45) {
+            Some(q) => build(&["-preset", "medium", "-bf", "2"], vec!["-global_quality".into(), q]),
+            None => build(&["-preset", "medium", "-bf", "2"], caps),
+        },
         _ => return None,
     })
 }
@@ -580,6 +654,101 @@ mod tests {
         }
         assert!(CACHE.get(slow_tries, |d| d.is_none()), "nothing was learnt, and it can be asked again");
         assert!(CACHE.probing());
+    }
+
+    fn has_not(args: &[String], flag: &str) -> bool {
+        !args.iter().any(|x| x == flag)
+    }
+
+    #[test]
+    fn a_quality_recording_sets_each_card_encoder_by_its_own_control_and_no_bitrate_caps() {
+        let nvenc = quality_args("h264_nvenc", 70).unwrap();
+        for pair in [["-rc", "vbr"], ["-cq", "25"], ["-b:v", "0"], ["-tune", "hq"], ["-bf", "2"]] {
+            assert!(has(&nvenc, pair), "nvenc {pair:?} in {nvenc:?}");
+        }
+        let amf = quality_args("h264_amf", 70).unwrap();
+        for pair in [["-rc", "cqp"], ["-qp_i", "25"], ["-qp_p", "25"], ["-usage", "transcoding"]] {
+            assert!(has(&amf, pair), "amf {pair:?} in {amf:?}");
+        }
+        let qsv = quality_args("h264_qsv", 70).unwrap();
+        for pair in [["-global_quality", "25"], ["-preset", "medium"]] {
+            assert!(has(&qsv, pair), "qsv {pair:?} in {qsv:?}");
+        }
+        for (name, a) in [("nvenc", &nvenc), ("amf", &amf), ("qsv", &qsv)] {
+            for flag in ["-maxrate", "-bufsize"] {
+                assert!(has_not(a, flag), "{name} has no {flag} in quality mode: {a:?}");
+            }
+        }
+        assert!(has_not(&amf, "-b:v") && has_not(&qsv, "-b:v") && has_not(&qsv, "-rc"), "{amf:?} {qsv:?}");
+        assert!(has_not(&nvenc, "-maxrate") && has(&nvenc, ["-b:v", "0"]));
+    }
+
+    #[test]
+    fn a_quality_is_mapped_to_the_encoders_own_scale_with_70_at_about_crf_20() {
+        assert_eq!(software_crf("libx264", 70), Some(20));
+        assert_eq!(software_crf("libx265", 70), Some(22));
+        assert_eq!(
+            quality_args("h264_nvenc", 70).map(|a| a[a.iter().position(|x| x == "-cq").unwrap() + 1].clone()),
+            Some("25".into())
+        );
+        assert_eq!(software_crf("libx264", 100), Some(12));
+        assert_eq!(software_crf("libx264", 0), Some(40), "the worst end is the coarsest");
+        // Lower quality is coarser (a higher CRF): the scale only gets finer as the slider goes up.
+        let mut last = u32::MAX;
+        for q in 0..=100 {
+            let crf = software_crf("libx264", q).unwrap();
+            assert!(crf <= last, "quality {q} gives CRF {crf}, above {last}");
+            last = crf;
+        }
+        assert_eq!(software_crf("libx264", 250), software_crf("libx264", 100), "clamped to 0 to 100");
+        assert_eq!(quality_args("h264_nvenc", 250), quality_args("h264_nvenc", 100));
+    }
+
+    #[test]
+    fn encoders_without_a_quality_keep_their_bitrate_and_say_so() {
+        assert!(quality_args("hevc_nvenc", 70).is_none());
+        assert!(software_crf("libsvtav1", 70).is_none());
+        assert!(has_quality("libx264") && has_quality("h264_qsv") && has_quality(AUTO));
+        assert!(!has_quality("libsvtav1") && !has_quality("hevc_amf"));
+        // A stream never asks for a quality, and its arguments are unchanged.
+        let a = video_args("h264_nvenc", Use::Stream, 6000).unwrap();
+        assert!(has(&a, ["-b:v", "6000k"]) && has(&a, ["-rc", "cbr"]), "{a:?}");
+    }
+
+    /// Needs a card: skipped without one. A recording at a quality really
+    /// encodes with the card's encoder, as ffprobe reads it back.
+    #[test]
+    fn a_quality_recording_really_encodes_with_the_card() {
+        if crate::ffmpeg::located().is_none() {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        }
+        let Some(codec) = real_encoder() else {
+            eprintln!("skipped: no hardware encoder works here");
+            return;
+        };
+        let Some(args) = quality_args(&codec, 70) else {
+            eprintln!("skipped: {codec} has no quality setting");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("livecraft-hwquality-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("clip.mp4");
+        let mut cmd = crate::sources::ffmpeg();
+        cmd.args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=2"])
+            .args(["-c:v", &codec, "-pix_fmt", "nv12", "-g", "60"])
+            .args(args)
+            .arg(&out);
+        let done = cmd.output().expect("ffmpeg starts");
+        assert!(done.status.success(), "{codec}: {}", String::from_utf8_lossy(&done.stderr));
+        let mut probe = Command::new(crate::ffmpeg::program("ffprobe"));
+        probe
+            .args(["-v", "error", "-select_streams", "v:0", "-count_frames"])
+            .args(["-show_entries", "stream=codec_name,width,height,nb_read_frames", "-of", "csv=p=0"])
+            .arg(&out);
+        let said = String::from_utf8_lossy(&probe.output().unwrap().stdout).trim().to_string();
+        assert_eq!(said, "h264,1280,720,60", "{codec}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

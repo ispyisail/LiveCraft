@@ -184,6 +184,7 @@ impl Engine {
                         h,
                         fps,
                         kbps: cfg.video_kbps,
+                        quality: cfg.quality(),
                         audio_kbps: cfg.audio_kbps,
                         audio: cfg.audio,
                     },
@@ -271,6 +272,7 @@ impl Engine {
             h,
             fps,
             kbps: c.kbps,
+            quality: None,
             audio_kbps: c.audio_kbps,
             audio: AudioPick::MASTER,
         };
@@ -335,6 +337,7 @@ impl Engine {
                 h,
                 fps,
                 kbps: cfg.video_kbps.min(20000),
+                quality: None,
                 audio_kbps: 160,
                 audio,
             });
@@ -389,6 +392,7 @@ impl Engine {
                 h,
                 fps,
                 kbps: c.kbps,
+                quality: None,
                 audio_kbps: 160,
                 audio: c.audio,
             });

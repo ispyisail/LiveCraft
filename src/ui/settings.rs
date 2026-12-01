@@ -308,9 +308,25 @@ impl App {
                         }
                         self.codec_combo(ui, "codec", &mut r.codec);
                     });
-                    ui.add(
-                        egui::Slider::new(&mut r.video_kbps, 1000..=100000).text(t!("settings.video_kbps")),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(t!("settings.rate"));
+                        ui.selectable_value(&mut r.rate, RateMode::Bitrate, t!("settings.rate_bitrate"));
+                        ui.selectable_value(&mut r.rate, RateMode::Quality, t!("settings.rate_quality"));
+                    });
+                    match r.rate {
+                        RateMode::Bitrate => {
+                            ui.add(
+                                egui::Slider::new(&mut r.video_kbps, 1000..=100000)
+                                    .text(t!("settings.video_kbps")),
+                            );
+                        }
+                        RateMode::Quality => {
+                            ui.add(egui::Slider::new(&mut r.quality, 0..=100).text(t!("settings.quality")));
+                            if !crate::hwenc::has_quality(&r.codec) {
+                                ui.label(RichText::new(t!("settings.quality_unmapped")).small().color(DIM));
+                            }
+                        }
+                    }
                     ui.add(egui::Slider::new(&mut r.audio_kbps, 64..=320).text(t!("settings.audio_kbps")));
                 }
                 ui.add(egui::Slider::new(&mut r.split_minutes, 0..=240).text(t!("settings.split_minutes")));
