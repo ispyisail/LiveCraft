@@ -1161,7 +1161,7 @@ impl RecordCfg {
         Self {
             enabled,
             container: "mp4".into(),
-            codec: "libx264".into(),
+            codec: crate::hwenc::AUTO.into(),
             profile: String::new(),
             video_kbps,
             audio_kbps: 192,
@@ -1231,7 +1231,7 @@ impl Default for StreamCfg {
             shared: true,
             kbps: 6000,
             audio_kbps: 160,
-            codec: "libx264".into(),
+            codec: crate::hwenc::AUTO.into(),
         }
     }
 }
@@ -1389,6 +1389,10 @@ pub struct Project {
     pub layer_templates: Vec<LayerTemplate>,
     /// Lets heavy files and network streams be decoded by the graphics card.
     pub hardware_decoding: bool,
+    /// The codecs saved here were looked at once for `migrate`. A file from
+    /// before it lacks this, so it reads as not yet, whatever `blank` says.
+    #[serde(default = "bool::default")]
+    pub codecs_migrated: bool,
 }
 
 impl Default for Project {
@@ -1405,6 +1409,24 @@ pub fn without_passphrase(url: &str) -> String {
 }
 
 impl Project {
+    /// Brings a saved project up to date once, right after it was read.
+    ///
+    /// Recordings and streams used to be made with libx264 unless another
+    /// encoder was picked, and a saved "libx264" cannot be told from a pick of
+    /// it. As the program now chooses by default (see `hwenc`), a project from
+    /// before that has libx264 where it is the default read as "automatic",
+    /// which still gives libx264 on a computer without a working card encoder.
+    /// Done once: a project saved since keeps libx264 where it was picked.
+    pub fn migrate(&mut self) {
+        if self.codecs_migrated {
+            return;
+        }
+        let old = "libx264";
+        self.records.iter_mut().filter(|r| r.codec == old).for_each(|r| r.codec = crate::hwenc::AUTO.into());
+        self.streams.iter_mut().filter(|s| s.codec == old).for_each(|s| s.codec = crate::hwenc::AUTO.into());
+        self.codecs_migrated = true;
+    }
+
     /// A project file travels; keys and passphrases stay on this computer.
     pub fn without_secrets(mut self) -> Self {
         self.streams.iter_mut().for_each(|s| s.key.clear());
@@ -1475,6 +1497,7 @@ impl Project {
             data_sources: Vec::new(),
             layer_templates: Vec::new(),
             hardware_decoding: true,
+            codecs_migrated: true,
         }
     }
 
@@ -1573,6 +1596,55 @@ mod record_tests {
         assert_eq!((r.extension(), r.encoder()), ("mkv", "libx265"));
         let bare: RecordCfg = serde_json::from_str("{}").unwrap();
         assert_eq!(bare.extension(), "mp4");
+    }
+
+    #[test]
+    fn new_outputs_are_automatic() {
+        let p = Project::blank();
+        assert!(p.records.iter().all(|r| r.codec == "auto") && p.streams.iter().all(|s| s.codec == "auto"));
+        assert!(p.codecs_migrated);
+        assert_eq!(RecordCfg::default().encoder(), "auto");
+    }
+
+    /// A project as an older version saved it: every output holds `codec`,
+    /// and nothing says the codecs were looked at.
+    fn saved_before(records: [&str; 2], streams: [&str; 5]) -> Project {
+        let mut v = serde_json::to_value(Project::blank()).unwrap();
+        v.as_object_mut().unwrap().remove("codecs_migrated");
+        for (i, c) in records.iter().enumerate() {
+            v["records"][i]["codec"] = (*c).into();
+        }
+        for (i, c) in streams.iter().enumerate() {
+            v["streams"][i]["codec"] = (*c).into();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn an_old_project_with_libx264_becomes_automatic_but_other_picks_stay() {
+        let mut p = saved_before(
+            ["libx264", "libx265"],
+            ["libx264", "h264_nvenc", "libsvtav1", "libx264", "hevc_qsv"],
+        );
+        assert!(!p.codecs_migrated, "a file without the marker reads as not yet migrated");
+        p.migrate();
+        let records: Vec<&str> = p.records.iter().map(|r| r.codec.as_str()).collect();
+        let streams: Vec<&str> = p.streams.iter().map(|s| s.codec.as_str()).collect();
+        assert_eq!(records, ["auto", "libx265"]);
+        assert_eq!(streams, ["auto", "h264_nvenc", "libsvtav1", "auto", "hevc_qsv"]);
+        assert!(p.codecs_migrated);
+    }
+
+    #[test]
+    fn libx264_picked_after_the_migration_is_kept() {
+        let mut p = saved_before(["libx264", "libx264"], ["libx264"; 5]);
+        p.migrate();
+        p.records[0].codec = "libx264".into();
+        let saved = serde_json::to_string(&p).unwrap();
+        let mut again: Project = serde_json::from_str(&saved).unwrap();
+        again.migrate();
+        assert_eq!(again.records[0].codec, "libx264", "an explicit pick survives a reload");
+        assert_eq!(again.records[1].codec, "auto");
     }
 
     #[test]

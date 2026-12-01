@@ -92,6 +92,8 @@ widgets.codec_av1_cpu = AV1 CPU
 widgets.codec_h264_nvidia = H.264 NVIDIA GPU
 widgets.codec_hevc_nvidia = HEVC NVIDIA GPU
 widgets.codec_av1_nvidia = AV1 NVIDIA GPU
+widgets.codec_auto = Automatic ({name})
+widgets.codec_auto_checking = Automatic (checking the graphics card)
 
 # src/ui/inputs.rs
 inputs.tab_all = All
@@ -845,6 +847,7 @@ outputs.recording_stopped = Recording stopped: {reason}
 outputs.streaming_stopped = Streaming stopped: {reason}
 outputs.multi_failed = Multi-record: {reason}
 outputs.srt_stopped = SRT stopped: {reason}
+outputs.hardware_fallback = {label}: the {encoder} encoder did not start, so it now uses the processor (libx264). {reason}
 
 # src/audio.rs
 audio.default_output = Default output

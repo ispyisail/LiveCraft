@@ -543,12 +543,21 @@ impl Engine {
             }
             if let Some(i) = list.iter().position(|e| e.failure().is_some()) {
                 let enc = list.remove(i);
-                let reason = enc.failure().unwrap_or_default();
-                problem = Some(if recording {
-                    t!("outputs.recording_stopped", reason = reason)
-                } else {
-                    t!("outputs.streaming_stopped", reason = reason)
-                });
+                match try_software(&enc, true) {
+                    Some((replacement, said)) => {
+                        // In the place of the one that ended: fed from the next picture on.
+                        list.insert(i, replacement);
+                        problem = Some(said);
+                    }
+                    None => {
+                        let reason = enc.failure().unwrap_or_default();
+                        problem = Some(if recording {
+                            t!("outputs.recording_stopped", reason = reason)
+                        } else {
+                            t!("outputs.streaming_stopped", reason = reason)
+                        });
+                    }
+                }
                 finish_later(vec![enc], Duration::from_secs(2));
             }
         }
@@ -561,8 +570,16 @@ impl Engine {
         }
         let mut multi = self.multi.lock().unwrap();
         if let Some(i) = multi.iter().position(|(_, e)| e.failure().is_some()) {
-            let (_, enc) = multi.remove(i);
-            problem = Some(t!("outputs.multi_failed", reason = enc.failure().unwrap_or_default()));
+            let (id, enc) = multi.remove(i);
+            match try_software(&enc, false) {
+                Some((replacement, said)) => {
+                    multi.insert(i, (id, replacement));
+                    problem = Some(said);
+                }
+                None => {
+                    problem = Some(t!("outputs.multi_failed", reason = enc.failure().unwrap_or_default()))
+                }
+            }
             finish_later(vec![enc], Duration::from_secs(2));
         }
         drop(multi);
@@ -577,6 +594,27 @@ impl Engine {
             *self.output_error.lock().unwrap() = problem;
         }
     }
+}
+
+/// An output whose hardware encoder would not start, started again with
+/// libx264, and what to tell the person. `None` when the end was not the
+/// encoder's, or the new one will not start either: the output then stops, as
+/// any other that fails. The software one asks for no hardware, so this
+/// cannot go round again.
+fn try_software(ended: &Encoder, program: bool) -> Option<(Encoder, String)> {
+    let (spec, reason) = ended.fallback()?;
+    let (label, hardware) = (spec.label.clone(), ended.codec.clone());
+    // Only the encoder's name goes to the log: the reason may carry an address.
+    eprintln!("{label}: {hardware} did not start, using libx264");
+    let started = if program { Encoder::start_program(spec) } else { Encoder::start(spec) };
+    let replacement = started.ok()?;
+    let said = t!(
+        "outputs.hardware_fallback",
+        label = label,
+        encoder = crate::hwenc::short_name(&hardware),
+        reason = reason
+    );
+    Some((replacement, said))
 }
 
 #[cfg(test)]
