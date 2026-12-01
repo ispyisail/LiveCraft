@@ -627,6 +627,32 @@ fn the_automatic_codec_is_offered_and_saved() {
     end(h);
 }
 
+/// Each recorder and stream destination picks its own size and rate, within
+/// the project's: its height at the project's shape, and the project's rate
+/// or a division of it.
+#[test]
+fn an_output_picks_its_own_size_and_rate_in_the_settings() {
+    let mut h = desk(small_project());
+    h.state_mut().settings_open = true;
+    h.state_mut().settings_tab = 3;
+    h.run_steps(3);
+    assert_eq!(project(&h).records[0].size, "");
+    // The first recorder's combo boxes: profile, encoder, size, rate.
+    h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(2).unwrap().click();
+    h.run_steps(3);
+    click(&mut h, "360p (640x360)");
+    assert_eq!(project(&h).records[0].size, "360p");
+    // The project is at 30 pictures a second: half and a third are offered.
+    h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(3).unwrap().click();
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label("1/3 de la cadence du projet (10 i/s)").count(), 1);
+    click(&mut h, "1/2 de la cadence du projet (15 i/s)");
+    assert_eq!(project(&h).records[0].rate_div, 2);
+    // The other recorder is left as it was.
+    assert_eq!((project(&h).records[1].size.as_str(), project(&h).records[1].rate_div), ("", 1));
+    end(h);
+}
+
 #[test]
 fn a_settings_change_does_not_undo_what_the_desk_just_did() {
     let mut h = desk(small_project());
