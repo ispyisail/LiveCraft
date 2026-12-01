@@ -10,6 +10,7 @@ use crate::gpu;
 use crate::model::*;
 use crate::nv12::{self, Nv12};
 use crate::output::Encoder;
+use crate::outsize;
 use crate::sets;
 use crate::sources::InputRt;
 use crate::text;
@@ -138,16 +139,20 @@ struct OnGpu {
     painter: gpu::Painter,
     pics: Pictures<gpu::Painter>,
     program: Option<gpu::Readback>,
-    /// The picture on its way back brings its NV12 planes.
-    program_nv12: bool,
+    /// The picture on its way back brings its NV12 planes at these sizes.
+    program_sizes: Vec<(usize, usize)>,
 }
 
 #[derive(Default)]
 struct Mixer {
     pool: Vec<Arc<Frame>>,
-    /// The program in NV12 for the encoders, made once for each picture.
-    nv12: Option<(Arc<Frame>, Arc<Nv12>)>,
+    /// The program in NV12 for the encoders, made once for each picture and
+    /// each size asked: outputs of one size share it.
+    nv12: HashMap<(usize, usize), (Arc<Frame>, Arc<Nv12>)>,
     nv12_pool: Vec<Arc<Nv12>>,
+    /// The program scaled for the outputs that are not made at its size,
+    /// once for each picture and size.
+    scaled: HashMap<(usize, usize), (Arc<Frame>, Arc<Frame>)>,
     last_sig: u64,
     cpu: Cpu,
     pics: Pictures<Cpu>,
@@ -277,7 +282,7 @@ impl Mixer {
                     painter,
                     pics: Pictures::default(),
                     program: None,
-                    program_nv12: false,
+                    program_sizes: Vec::new(),
                 }));
                 Some(Compositor::Gpu(name))
             }
@@ -315,16 +320,19 @@ impl Mixer {
     /// Composes the output picture. From the processor it is ready at once;
     /// from the graphics card it comes back with `collect_program`, its copy
     /// running meanwhile.
-    fn compose_program(&mut self, c: &Ctx, nv12: bool) -> Option<Frame> {
+    ///
+    /// `sizes` are those the program is wanted in as NV12, each made on the
+    /// card in the same batch; one that `nv12::fits` not is left to ffmpeg.
+    fn compose_program(&mut self, c: &Ctx, sizes: &[(usize, usize)]) -> Option<Frame> {
         let (w, h) = (c.plan.snap.w, c.plan.snap.h);
         if let Some(g) = &mut self.gpu {
             let mut out = g.painter.canvas(w, h);
             g.pics.compose(&mut g.painter, c, &mut out);
-            g.program_nv12 = nv12 && nv12::fits(w, h);
-            g.program = Some(if g.program_nv12 {
-                g.painter.start_readback_nv12(out)
-            } else {
+            g.program_sizes = sizes.iter().copied().filter(|s| nv12::fits(s.0, s.1)).collect();
+            g.program = Some(if g.program_sizes.is_empty() {
                 g.painter.start_readback(out)
+            } else {
+                g.painter.start_readback_nv12(out, &g.program_sizes)
             });
             return None;
         }
@@ -335,65 +343,94 @@ impl Mixer {
 
     /// The output picture back from the card. Had the card been left on the
     /// way, the processor composes it again at once.
-    fn collect_program(&mut self, c: &Ctx) -> Option<(Frame, Option<Nv12>)> {
+    fn collect_program(&mut self, c: &Ctx) -> Option<(Frame, Vec<Nv12>)> {
         let back = self.gpu.as_mut().and_then(|g| g.program.take());
         if back.is_none() && !std::mem::take(&mut self.program_owed) {
             return None;
         }
         let (w, h) = (c.plan.snap.w, c.plan.snap.h);
         let mut out = self.take_buffer(w, h);
-        let mut nv = None;
-        let wants = back.is_some() && self.gpu.as_ref().is_some_and(|g| g.program_nv12);
-        let spare = wants.then(|| self.take_nv12(w, h));
+        let mut nv = Vec::new();
+        let sizes = match &self.gpu {
+            Some(g) if back.is_some() => g.program_sizes.clone(),
+            _ => Vec::new(),
+        };
+        let mut spare: Vec<Nv12> = sizes.iter().map(|s| self.take_nv12(s.0, s.1)).collect();
         if let (Some(back), Some(g)) = (back, &mut self.gpu) {
-            if let Some(mut n) = spare {
-                g.painter.finish_readback_nv12(back, &mut out, &mut n);
-                nv = Some(n);
-            } else {
+            if spare.is_empty() {
                 g.painter.finish_readback(back, &mut out);
+            } else {
+                g.painter.finish_readback_nv12(back, &mut out, &mut spare);
+                nv = std::mem::take(&mut spare);
             }
         }
         if self.gpu.is_none() || self.leave_failed_card() {
             self.program_owed = false;
             self.pics.compose(&mut self.cpu, c, &mut out);
-            nv = None;
+            nv.clear();
         }
         Some((out, nv))
     }
 
-    /// The program as NV12, from the card when it came with the picture,
-    /// else made here, once for each picture.
-    fn program_nv12(&mut self, out: &Arc<Frame>) -> Option<Arc<Nv12>> {
-        if !nv12::fits(out.w, out.h) {
+    /// The program as NV12 at `size`, from the card when it came with the
+    /// picture, else made here, once for each picture and size.
+    fn nv12_at(&mut self, out: &Arc<Frame>, size: (usize, usize)) -> Option<Arc<Nv12>> {
+        if !nv12::fits(size.0, size.1) {
             return None;
         }
-        if let Some((from, n)) = &self.nv12
+        if let Some((from, n)) = self.nv12.get(&size)
             && Arc::ptr_eq(from, out)
         {
             return Some(n.clone());
         }
-        let mut n = self.take_nv12(out.w, out.h);
-        Nv12::from_rgba(out, &mut n);
+        let mut n = self.take_nv12(size.0, size.1);
+        let scaled = self.frame_at(out, size);
+        Nv12::from_rgba(&scaled, &mut n);
         let n = Arc::new(n);
         self.keep_nv12(out.clone(), n.clone());
         Some(n)
     }
 
+    /// The program as a picture of `size`, scaled once for each picture.
+    fn frame_at(&mut self, out: &Arc<Frame>, size: (usize, usize)) -> Arc<Frame> {
+        if (out.w, out.h) == size {
+            return out.clone();
+        }
+        if let Some((from, f)) = self.scaled.get(&size)
+            && Arc::ptr_eq(from, out)
+        {
+            return f.clone();
+        }
+        let f = Arc::new(outsize::scale(out, size.0, size.1));
+        self.scaled.insert(size, (out.clone(), f.clone()));
+        f
+    }
+
+    /// Lets go of what was made from programs that are no more.
+    fn forget_old_programs(&mut self, current: &Arc<Frame>) {
+        self.scaled.retain(|_, (from, _)| Arc::ptr_eq(from, current));
+        let gone: Vec<_> = self.nv12.extract_if(|_, (from, _)| !Arc::ptr_eq(from, current)).collect();
+        self.nv12_pool.extend(gone.into_iter().map(|(_, (_, n))| n));
+        self.nv12_pool.truncate(8);
+    }
+
     /// A retired NV12 picture nobody reads any more, else a fresh one.
     fn take_nv12(&mut self, w: usize, h: usize) -> Nv12 {
-        self.nv12_pool.retain(|a| (a.w, a.h) == (w, h));
+        let wanted = |a: &Arc<Nv12>| (a.w, a.h) == (w, h);
+        let sizes: Vec<_> = self.nv12.keys().copied().collect();
+        self.nv12_pool.retain(|a| wanted(a) || sizes.contains(&(a.w, a.h)));
         self.nv12_pool
             .iter()
-            .position(|a| Arc::strong_count(a) == 1)
+            .position(|a| wanted(a) && Arc::strong_count(a) == 1)
             .and_then(|i| Arc::try_unwrap(self.nv12_pool.swap_remove(i)).ok())
             .unwrap_or_else(|| Nv12::new(w, h))
     }
 
     fn keep_nv12(&mut self, from: Arc<Frame>, n: Arc<Nv12>) {
-        if let Some((_, old)) = self.nv12.replace((from, n)) {
+        if let Some((_, old)) = self.nv12.insert((n.w, n.h), (from, n)) {
             self.nv12_pool.push(old);
         }
-        self.nv12_pool.truncate(4);
+        self.nv12_pool.truncate(8);
     }
 
     /// Gives each Video Delay its source's finished picture for the tick
@@ -1056,8 +1093,8 @@ impl Engine {
         }
         m.last_sig = sig;
 
-        if let Some(out) = m.compose_program(c, self.nv12_wanted()) {
-            self.publish_program(m, out, None);
+        if let Some(out) = m.compose_program(c, &self.nv12_sizes()) {
+            self.publish_program(m, out, Vec::new());
         }
         true
     }
@@ -1069,19 +1106,23 @@ impl Engine {
         }
     }
 
-    /// Whether a recording or stream takes the program as NV12.
-    fn nv12_wanted(&self) -> bool {
-        self.recorders
-            .lock()
-            .unwrap()
-            .iter()
-            .chain(self.streamers.lock().unwrap().iter())
-            .any(Encoder::takes_nv12)
+    /// The sizes the recordings and streams take the program as NV12 at, each
+    /// once however many outputs are of it.
+    fn nv12_sizes(&self) -> Vec<(usize, usize)> {
+        let mut sizes = Vec::new();
+        let recorders = self.recorders.lock().unwrap();
+        let streamers = self.streamers.lock().unwrap();
+        for enc in recorders.iter().chain(streamers.iter()).filter(|e| e.takes_nv12()) {
+            if !sizes.contains(&enc.size()) {
+                sizes.push(enc.size());
+            }
+        }
+        sizes
     }
 
-    fn publish_program(&self, m: &mut Mixer, out: Frame, nv: Option<Nv12>) {
+    fn publish_program(&self, m: &mut Mixer, out: Frame, nv: Vec<Nv12>) {
         let out = Arc::new(out);
-        if let Some(nv) = nv {
+        for nv in nv {
             m.keep_nv12(out.clone(), Arc::new(nv));
         }
         let old = std::mem::replace(&mut *self.program.lock().unwrap(), out);
@@ -1137,27 +1178,37 @@ impl Engine {
     /// place the picture by it, and replays find pictures by it.
     fn feed_outputs(&self, m: &mut Mixer, c: &Ctx, at: u64) {
         let out = self.program.lock().unwrap().clone();
-        let nv = if self.nv12_wanted() { m.program_nv12(&out) } else { None };
-        let push = |enc: &Encoder| match &nv {
-            Some(n) if enc.takes_nv12() => enc.push_nv12(n.clone(), at),
-            _ => enc.push_video(out.clone(), at),
+        m.forget_old_programs(&out);
+        // Each output takes the program at its own size and rate: those of one
+        // size share the picture, which was made once for them.
+        let push = |m: &mut Mixer, enc: &Encoder| {
+            if !enc.due() {
+                return;
+            }
+            match enc.takes_nv12().then(|| m.nv12_at(&out, enc.size())).flatten() {
+                Some(n) => enc.push_nv12(n, at),
+                None => enc.push_video(m.frame_at(&out, enc.size()), at),
+            }
         };
-        self.recorders.lock().unwrap().iter().for_each(push);
-        self.streamers.lock().unwrap().iter().for_each(push);
+        self.recorders.lock().unwrap().iter().for_each(|e| push(m, e));
+        self.streamers.lock().unwrap().iter().for_each(|e| push(m, e));
         for net in self.net.lock().unwrap().iter() {
             net.push_video(out.clone());
         }
         for (id, enc) in self.multi.lock().unwrap().iter() {
-            if let Some(f) = m.picture(*id, c, 0) {
-                enc.push_video(f, at);
+            if enc.due()
+                && let Some(f) = m.picture(*id, c, 0)
+            {
+                enc.push_video(outsize::fit(f, enc.size()), at);
             }
         }
         let srt: Vec<Route> = self.srt.lock().unwrap().iter().map(|(r, _)| *r).collect();
         for (n, route) in srt.into_iter().enumerate() {
             if let Some(f) = self.route_frame(route, m, c)
                 && let Some((_, enc)) = self.srt.lock().unwrap().get(n)
+                && enc.due()
             {
-                enc.push_video(f, at);
+                enc.push_video(outsize::fit(f, enc.size()), at);
             }
         }
         let cams: Vec<u64> = self.replay.lock().unwrap().cams.iter().map(|c| c.input).collect();
@@ -1175,13 +1226,15 @@ impl Engine {
         for e in self.ending.lock().unwrap().list.iter() {
             let picture = match e.input {
                 None => {
-                    push(&e.encoder);
+                    push(m, &e.encoder);
                     continue;
                 }
                 Some(id) => pictures.iter().find(|(i, _)| *i == id).map(|(_, f)| f),
             };
-            if let Some(f) = picture {
-                e.encoder.push_video(f.clone(), at);
+            if let Some(f) = picture
+                && e.encoder.due()
+            {
+                e.encoder.push_video(outsize::fit(f.clone(), e.encoder.size()), at);
             }
         }
     }

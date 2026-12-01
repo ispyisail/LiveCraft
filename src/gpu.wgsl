@@ -372,7 +372,9 @@ fn fs_mask(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
 // NV12 for the encoders, as `nv12.rs` does it, sum for sum. Each pixel written
 // holds four bytes of a plane, so the targets are a quarter as wide as the
-// picture.
+// picture made. The picture made may be smaller than the one read: P.map.zw
+// is the source pixels per pixel made, across and down, and each pixel made
+// is the mean of the area of the source it covers, as `outsize::scale` does.
 fn level(k: vec3<i32>, rgb: vec3<i32>, base: i32) -> f32 {
     let v = (dot(k, rgb) + (base << 16u) + (1 << 15u)) >> 16u;
     return f32(clamp(v, 0, 255)) / 255.0;
@@ -382,6 +384,31 @@ fn rgb_at(x: i32, y: i32) -> vec3<i32> {
     return vec3<i32>(texel(a, x, y).rgb);
 }
 
+// The pixel (x, y) of the picture made.
+fn rgb_made(x: i32, y: i32) -> vec3<i32> {
+    let rx = P.map.z;
+    let ry = P.map.w;
+    if (rx == 1.0 && ry == 1.0) {
+        return rgb_at(x, y);
+    }
+    let size = vec2<i32>(textureDimensions(a));
+    let x0 = f32(x) * rx;
+    let x1 = x0 + rx;
+    let y0 = f32(y) * ry;
+    let y1 = y0 + ry;
+    let ix1 = min(i32(ceil(x1)), size.x);
+    let iy1 = min(i32(ceil(y1)), size.y);
+    var acc = vec3<f32>(0.0);
+    for (var iy = min(i32(floor(y0)), size.y - 1); iy < iy1; iy++) {
+        let wy = max(min(f32(iy + 1), y1) - max(f32(iy), y0), 0.0);
+        for (var ix = min(i32(floor(x0)), size.x - 1); ix < ix1; ix++) {
+            let wx = max(min(f32(ix + 1), x1) - max(f32(ix), x0), 0.0);
+            acc += vec3<f32>(rgb_at(ix, iy)) * (wx * wy);
+        }
+    }
+    return vec3<i32>(floor(acc / (rx * ry) + vec3<f32>(0.5)));
+}
+
 // Four luma values: the pixels 4x..4x+3 of row y.
 @fragment
 fn fs_luma(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
@@ -389,15 +416,15 @@ fn fs_luma(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let y = i32(pos.y);
     let k = vec3<i32>(11966, 40254, 4064);
     return vec4<f32>(
-        level(k, rgb_at(x, y), 16),
-        level(k, rgb_at(x + 1, y), 16),
-        level(k, rgb_at(x + 2, y), 16),
-        level(k, rgb_at(x + 3, y), 16),
+        level(k, rgb_made(x, y), 16),
+        level(k, rgb_made(x + 1, y), 16),
+        level(k, rgb_made(x + 2, y), 16),
+        level(k, rgb_made(x + 3, y), 16),
     );
 }
 
 fn block_mean(x: i32, y: i32) -> vec3<i32> {
-    return (rgb_at(x, y) + rgb_at(x + 1, y) + rgb_at(x, y + 1) + rgb_at(x + 1, y + 1) + vec3<i32>(2)) >> vec3<u32>(2u);
+    return (rgb_made(x, y) + rgb_made(x + 1, y) + rgb_made(x, y + 1) + rgb_made(x + 1, y + 1) + vec3<i32>(2)) >> vec3<u32>(2u);
 }
 
 // Two blue and red pairs: the 2x2 blocks at columns 4x and 4x+2 of rows 2y, 2y+1.

@@ -38,9 +38,13 @@ pub struct Spec {
     pub label: String,
     pub target: Target,
     pub codec: String,
+    /// The output's own size and rate, which may be below the project's.
     pub w: usize,
     pub h: usize,
     pub fps: u32,
+    /// Of the pictures fed, one in this many is taken: the project's rate
+    /// over `fps`. See `Encoder::due`.
+    pub every: u32,
     pub kbps: u32,
     pub audio_kbps: u32,
     pub audio: AudioPick,
@@ -69,6 +73,9 @@ pub struct Encoder {
     writers: Option<(JoinHandle<Option<PictureTail>>, JoinHandle<Option<SoundTail>>)>,
     size: (usize, usize),
     fps: u32,
+    /// Take one picture fed in this many, and how many were fed.
+    every: u32,
+    fed: AtomicU64,
     channels: usize,
     pub label: String,
     /// The encoder that runs, "automatic" resolved.
@@ -603,6 +610,8 @@ impl Encoder {
             writers: Some((picture_writer, sound)),
             size: (s.w, s.h),
             fps: s.fps,
+            every: s.every.max(1),
+            fed: AtomicU64::new(0),
             channels,
             label: s.label,
             codec: s.codec,
@@ -633,6 +642,18 @@ impl Encoder {
     /// show in the file even after pictures were lost on the way.
     pub fn pictures(&self) -> Arc<Mutex<FrameLog>> {
         self.pictures.clone()
+    }
+
+    /// The size this output is made at, and the pictures it must be fed.
+    pub fn size(&self) -> (usize, usize) {
+        self.size
+    }
+
+    /// Whether this tick's picture is one this output takes. Asked once for
+    /// each picture the project makes: at half the rate every second one is
+    /// taken, so they are dropped evenly, the first one included.
+    pub fn due(&self) -> bool {
+        self.every <= 1 || self.fed.fetch_add(1, Ordering::Relaxed).is_multiple_of(self.every as u64)
     }
 
     /// `at` is the time on the shared clock the picture stands for: the file
@@ -833,6 +854,7 @@ mod tests {
             w: 1920,
             h: 1080,
             fps: 30,
+            every: 1,
             kbps: 25000,
             audio_kbps: 192,
             audio: AudioPick::MASTER,
@@ -919,6 +941,7 @@ mod tests {
             w: 1920,
             h: 1080,
             fps: 50,
+            every: 1,
             kbps: 6000,
             audio_kbps: 160,
             audio: AudioPick::MASTER,
@@ -1009,6 +1032,7 @@ mod tests {
             w: 320,
             h: 180,
             fps: 25,
+            every: 1,
             kbps: 1000,
             audio_kbps: 64,
             audio: AudioPick::MASTER,
@@ -1034,6 +1058,77 @@ mod tests {
         second.finish(Duration::from_secs(1));
         enc.finish(Duration::from_secs(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Half the rate takes every second picture, the first included, and a
+    /// third every third: dropped evenly, not in runs.
+    #[test]
+    fn pictures_are_dropped_evenly_for_a_division_of_the_rate() {
+        for (every, kept) in [(1, 12), (2, 6), (3, 4)] {
+            let mut enc = finishing(idle_process(2), Duration::ZERO, 0);
+            enc.every = every;
+            let taken: Vec<usize> = (0..12).filter(|_| enc.due()).collect();
+            assert_eq!(taken.len(), kept, "every {every}");
+            let gaps: Vec<usize> = taken.windows(2).map(|w| w[1] - w[0]).collect();
+            assert!(gaps.iter().all(|g| *g == every as usize), "every {every}: gaps {gaps:?}");
+            assert_eq!(taken[0], 0, "the first picture is taken");
+        }
+    }
+
+    /// The raw input is told the output's own size and rate, and keyframes
+    /// stay two seconds apart at that rate.
+    #[test]
+    fn an_encoder_is_sized_and_timed_by_its_own_setting() {
+        if crate::ffmpeg::located().is_none() {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("livecraft-enc-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = Spec {
+            label: "Stream".into(),
+            target: Target::File { path: dir.join("s.mp4").to_string_lossy().into_owned(), split_minutes: 0 },
+            codec: "libx264".into(),
+            w: 640,
+            h: 360,
+            fps: 25,
+            every: 2,
+            kbps: 500,
+            audio_kbps: 64,
+            audio: AudioPick::MASTER,
+        };
+        let enc = Encoder::start_program(spec).unwrap();
+        assert_eq!(enc.size(), (640, 360));
+        assert!(enc.takes_nv12());
+        // Only its own size gets through; a project-sized picture does not.
+        enc.push_video(Arc::new(Frame::new(1280, 720)), clock::now());
+        assert_eq!(enc.sent.load(Ordering::Relaxed), 0);
+        enc.push_video(Arc::new(Frame::new(640, 360)), clock::now());
+        enc.push_nv12(Arc::new(Nv12::new(1280, 720)), clock::now());
+        enc.push_nv12(Arc::new(Nv12::new(640, 360)), clock::now());
+        assert_eq!(enc.sent.load(Ordering::Relaxed), 2);
+        enc.finish(Duration::from_secs(5));
+        let a = quality_for_at("libx264", rtmp(), 25);
+        assert!(has(&a, ["-g", "50"]), "two seconds at its own 25: {a:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn quality_for_at(codec: &str, target: Target, fps: u32) -> Vec<String> {
+        let spec = Spec {
+            label: String::new(),
+            target,
+            codec: codec.into(),
+            w: 1280,
+            h: 720,
+            fps,
+            every: 2,
+            kbps: 3000,
+            audio_kbps: 128,
+            audio: AudioPick::MASTER,
+        };
+        let mut cmd = Command::new("ffmpeg");
+        add_quality(&mut cmd, &spec, true);
+        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
     #[test]
@@ -1103,6 +1198,8 @@ mod tests {
             writers: Some((pictures, sound)),
             size: (1920, 1080),
             fps: 30,
+            every: 1,
+            fed: AtomicU64::new(0),
             channels: 2,
             label: String::new(),
             codec: String::new(),
