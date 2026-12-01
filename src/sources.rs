@@ -754,6 +754,15 @@ fn run_telestrator(rt: &InputRt, w: usize, h: usize) {
 /// Reads ffmpeg's log on the side: keeps the file length, its chapters and
 /// the last line.
 pub(crate) fn watch_log(rt: &Arc<InputRt>, child: &mut Child) -> Arc<Mutex<String>> {
+    watch_log_noting(rt, child, |_| {})
+}
+
+/// Like `watch_log`, also showing every line to `note` as it arrives.
+pub(crate) fn watch_log_noting(
+    rt: &Arc<InputRt>,
+    child: &mut Child,
+    note: impl Fn(&str) + Send + 'static,
+) -> Arc<Mutex<String>> {
     let last = Arc::new(Mutex::new(String::new()));
     if let Some(err) = child.stderr.take() {
         let (rt, sink) = (rt.clone(), last.clone());
@@ -764,6 +773,7 @@ pub(crate) fn watch_log(rt: &Arc<InputRt>, child: &mut Child) -> Arc<Mutex<Strin
                 if let Some(ms) = parse_duration(&line) {
                     rt.dur_ms.store(ms, Ordering::Relaxed);
                 }
+                note(&line);
                 in_output |= line.starts_with("Output #");
                 if let (false, Some((n, ms))) = (in_output, parse_chapter(&line)) {
                     let mut chapters = rt.chapters.lock().unwrap();
@@ -779,6 +789,12 @@ pub(crate) fn watch_log(rt: &Arc<InputRt>, child: &mut Child) -> Arc<Mutex<Strin
         });
     }
     last
+}
+
+/// ffmpeg's answer when the sound output was given a map that matched nothing:
+/// the stream has no sound. The output is empty, and an empty output is fatal.
+pub(crate) fn lacks_audio_stream(line: &str) -> bool {
+    line.contains("[out#1/") && line.contains("does not contain any stream")
 }
 
 /// `Chapter #0:2: start 3.800000, end 6.000000` gives (2, 3800).
@@ -905,6 +921,9 @@ pub(crate) fn run_capture(
 ) {
     let size = w * h * 4;
     let mut state = CardState::new(card.is_some());
+    // Set once a stream proves to carry no sound. It is kept until the input
+    // starts again, which is when the URL or source may have changed.
+    let mut no_audio = false;
     while !rt.stopped() {
         let session_card = card.filter(|_| state.on_card);
         let mut cmd = ffmpeg();
@@ -914,7 +933,9 @@ pub(crate) fn run_capture(
         cmd.args(["-map", "0:v:0", "-vf", &fit_filter(w, h, fps)]);
         cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
         // Sound leaves over a local socket: stdout already carries pictures.
-        let audio_port = rt.audio.as_ref().and_then(|_| TcpListener::bind("127.0.0.1:0").ok());
+        let audio_port =
+            if rt.audio.is_some() && !no_audio { TcpListener::bind("127.0.0.1:0").ok() } else { None };
+        let sends_audio = audio_port.is_some();
         if let Some(port) = audio_port.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port()) {
             cmd.args(["-map", "0:a:0?", "-f", "s16le", "-ar", "48000", "-ac", "2"]);
             cmd.arg(format!("tcp://127.0.0.1:{port}"));
@@ -927,7 +948,13 @@ pub(crate) fn run_capture(
                 return;
             }
         };
-        let log = watch_log(rt, &mut child);
+        let no_audio_seen = Arc::new(AtomicBool::new(false));
+        let seen = no_audio_seen.clone();
+        let log = watch_log_noting(rt, &mut child, move |line| {
+            if lacks_audio_stream(line) {
+                seen.store(true, Ordering::Relaxed);
+            }
+        });
         let mut out = child.stdout.take().unwrap();
         rt.adopt(child);
         let over = Arc::new(AtomicBool::new(false));
@@ -965,6 +992,13 @@ pub(crate) fn run_capture(
         rt.kill_children();
         if rt.stopped() {
             return;
+        }
+        if sends_audio && no_audio_seen.load(Ordering::Relaxed) {
+            // The sound output was refused, so this session never sent a
+            // picture. Start again with pictures alone. This is not a fault
+            // of the card or the stream, so the card state is left as it is.
+            no_audio = true;
+            continue;
         }
         let stalled = stalled.is_some_and(|s| s.load(Ordering::Relaxed));
         let next = state.after(session_card.is_some(), got_any, stalled);
@@ -1156,5 +1190,80 @@ mod tests {
         r.pull(&mut out);
         assert_eq!(out[0], 1.0);
         assert_eq!(out[11], 0.0);
+    }
+
+    #[test]
+    fn a_refused_sound_output_is_recognised_in_the_log() {
+        assert!(lacks_audio_stream(
+            "[out#1/s16le @ 000001e6fb8414c0] Output file does not contain any stream"
+        ));
+        assert!(!lacks_audio_stream("[out#0/rawvideo @ 0x1] Output file does not contain any stream"));
+        assert!(!lacks_audio_stream("Error opening output files: Invalid argument"));
+        assert!(!lacks_audio_stream("  Stream #0:0: Video: h264, 1920x1080, 25 fps"));
+    }
+
+    /// A three-second test file with a picture and optionally a tone, made by
+    /// ffmpeg. The input loop reads it as it would a network stream, and starts
+    /// it again at its end.
+    fn local_stream(with_sound: bool) -> std::path::PathBuf {
+        let name = format!("livecraft-test-{}-{}.ts", std::process::id(), with_sound);
+        let path = std::env::temp_dir().join(name);
+        let mut cmd = ffmpeg();
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        cmd.args(["-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=3"]);
+        if with_sound {
+            cmd.args(["-f", "lavfi", "-i", "sine=frequency=440:d=3", "-c:a", "aac"]);
+        }
+        cmd.args(["-c:v", "mpeg2video", "-f", "mpegts"]).arg(&path);
+        cmd.stdin(Stdio::null());
+        assert!(cmd.status().expect("ffmpeg for the test stream").success());
+        path
+    }
+
+    fn wait_until(limit: Duration, mut ok: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if ok() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        ok()
+    }
+
+    /// Runs the real input loop on `url` until pictures (and sound, when
+    /// `want_sound`) have arrived, then stops it.
+    fn run_on(url: &str, want_sound: bool) -> (Arc<InputRt>, bool, bool) {
+        let rt = InputRt::new(true, true);
+        let worker = rt.clone();
+        let args = vec!["-i".to_string(), url.to_string()];
+        let run = thread::spawn(move || run_capture(&worker, args, 320, 240, 25, None));
+        let pictures = wait_until(Duration::from_secs(20), || rt.latest().is_some());
+        let sound = !want_sound
+            || wait_until(Duration::from_secs(10), || rt.audio.as_ref().is_some_and(|a| a.queued() > 4_800));
+        rt.shutdown();
+        run.join().unwrap();
+        (rt, pictures, sound)
+    }
+
+    #[test]
+    fn a_video_only_stream_gives_pictures() {
+        let path = local_stream(false);
+        let (rt, pictures, _) = run_on(path.to_str().unwrap(), false);
+        let _ = std::fs::remove_file(&path);
+        assert!(pictures, "a stream with no sound showed nothing");
+        assert!(
+            rt.launches.load(Ordering::Relaxed) >= 2,
+            "the refused sound output should have cost one restart"
+        );
+    }
+
+    #[test]
+    fn a_stream_with_sound_still_gives_pictures_and_sound() {
+        let path = local_stream(true);
+        let (_rt, pictures, sound) = run_on(path.to_str().unwrap(), true);
+        let _ = std::fs::remove_file(&path);
+        assert!(pictures, "a stream with sound showed nothing");
+        assert!(sound, "a stream with sound gave no sound");
     }
 }
