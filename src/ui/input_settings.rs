@@ -87,7 +87,8 @@ impl App {
             }
         }
         if input != before {
-            let source_changed = input.kind.restarts_source(&before.kind);
+            let source_changed = input.kind.restarts_source(&before.kind)
+                || (input.kind.can_deinterlace() && input.deinterlace != before.deinterlace);
             let live = !matches!(
                 input.kind,
                 Kind::Scene | Kind::Mix { .. } | Kind::VirtualSet { .. } | Kind::VideoDelay { .. }
@@ -158,6 +159,20 @@ impl App {
             ui.checkbox(&mut input.auto_restart, t!("input_settings.auto_restart"));
             ui.checkbox(&mut input.auto_pause, t!("input_settings.auto_pause"));
         });
+        if input.kind.can_deinterlace() {
+            ui.horizontal(|ui| {
+                ui.label(t!("input_settings.deinterlace"));
+                egui::ComboBox::from_id_salt("desentrelacement")
+                    .selected_text(input.deinterlace.label())
+                    .show_ui(ui, |ui| {
+                        for choice in Deinterlace::all() {
+                            ui.selectable_value(&mut input.deinterlace, choice, choice.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(t!("input_settings.deinterlace_tip"));
+            });
+        }
         ui.separator();
         self.source_editor(ui, input, project);
     }
