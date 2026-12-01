@@ -1133,6 +1133,10 @@ pub struct RecordCfg {
     pub folder: String,
     /// Starts a new file every so many minutes; 0 never.
     pub split_minutes: u32,
+    /// "" is the project's size, else a height such as "720p" (see `outsize`).
+    pub size: String,
+    /// Takes every this-many-th picture of the project: 1 all, 2 half, 3 a third.
+    pub rate_div: u32,
 }
 
 impl RecordCfg {
@@ -1147,6 +1151,8 @@ impl RecordCfg {
             audio: AudioPick::MASTER,
             folder: String::new(),
             split_minutes: 0,
+            size: String::new(),
+            rate_div: 1,
         }
     }
 
@@ -1199,6 +1205,10 @@ pub struct StreamCfg {
     pub kbps: u32,
     pub audio_kbps: u32,
     pub codec: String,
+    /// As `RecordCfg::size`. Of destination 1, or of one with its own quality.
+    pub size: String,
+    /// As `RecordCfg::rate_div`.
+    pub rate_div: u32,
 }
 
 impl Default for StreamCfg {
@@ -1211,6 +1221,8 @@ impl Default for StreamCfg {
             kbps: 6000,
             audio_kbps: 160,
             codec: crate::hwenc::AUTO.into(),
+            size: String::new(),
+            rate_div: 1,
         }
     }
 }
@@ -1235,6 +1247,10 @@ pub struct SrtOut {
     pub url: String,
     pub kbps: u32,
     pub audio: AudioPick,
+    /// As `RecordCfg::size`.
+    pub size: String,
+    /// As `RecordCfg::rate_div`.
+    pub rate_div: u32,
 }
 
 impl Default for SrtOut {
@@ -1245,6 +1261,8 @@ impl Default for SrtOut {
             url: "srt://127.0.0.1:9000?mode=caller".into(),
             kbps: 6000,
             audio: AudioPick::MASTER,
+            size: String::new(),
+            rate_div: 1,
         }
     }
 }
