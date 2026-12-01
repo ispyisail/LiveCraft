@@ -193,6 +193,15 @@ pub fn resolved_if_known() -> Option<String> {
     Some(choose(AUTO, d.best(&resting())))
 }
 
+/// The encoder `codec` runs as, as far as known without waiting: itself, or
+/// for `AUTO` what the finished tries gave, else `AUTO` still.
+pub fn resolved_if_known_for(codec: &str) -> String {
+    if codec != AUTO {
+        return codec.to_string();
+    }
+    resolved_if_known().unwrap_or_else(|| AUTO.to_string())
+}
+
 /// What the person calls an encoder, short.
 pub fn short_name(codec: &str) -> &'static str {
     match codec {
