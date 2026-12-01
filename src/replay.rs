@@ -280,6 +280,7 @@ impl Engine {
                 w,
                 h,
                 fps,
+                every: 1,
                 kbps: 20_000,
                 audio_kbps: 128,
                 audio: AudioPick::MASTER,
