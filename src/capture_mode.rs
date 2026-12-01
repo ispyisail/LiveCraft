@@ -87,7 +87,7 @@ pub fn parse_options(log: &str) -> Vec<Mode> {
                     _ => {}
                 }
             } else if let Some(v) = word.strip_prefix("fps=") {
-                match (v.parse::<f64>().ok().filter(|f| *f > 0.0), at_max) {
+                match (v.parse::<f64>().ok().filter(|f| *f > 0.0 && !f.is_nan()), at_max) {
                     (Some(f), false) => fps_min = Some(f),
                     (Some(f), true) => fps_max = Some(f),
                     _ => {}
@@ -97,8 +97,17 @@ pub fn parse_options(log: &str) -> Vec<Mode> {
         if let (Some(format), Some(min), Some(max), Some(fps_min), Some(fps_max)) =
             (format, min, max, fps_min, fps_max)
         {
-            let mode =
-                Mode { min, max, fps_min: fps_min.min(fps_max), fps_max: fps_max.max(fps_min), format };
+            // A device that cannot say its slowest rate prints `inf`: a range
+            // from as slow as you like up to its top rate. No top: no mode.
+            let (fps_min, fps_max) = match (fps_min.is_finite(), fps_max.is_finite()) {
+                (true, true) => (fps_min.min(fps_max), fps_max.max(fps_min)),
+                (false, true) => (1.0_f64.min(fps_max), fps_max),
+                (true, false) => (fps_min, fps_min),
+                (false, false) => continue,
+            };
+            // 60.0002 is 60.
+            let round = |f: f64| (f * 1000.0).round() / 1000.0;
+            let mode = Mode { min, max, fps_min: round(fps_min), fps_max: round(fps_max), format };
             if !modes.contains(&mode) {
                 modes.push(mode);
             }
@@ -657,6 +666,79 @@ video=Nothing: Immediate exit requested
         let mut f = Fallback::new(false);
         assert!(!f.after(false));
         assert!(!f.plain());
+    }
+
+    /// Desktop Video 16.5 with a 1080i50 signal: only the incoming mode, on two pins.
+    const BLACKMAGIC: &str = "[dshow @ 0000027277114c40] DirectShow video device options (from video devices)
+[dshow @ 0000027277114c40]  Pin \"Output0\" (alternative pin name \"0\")
+[dshow @ 0000027277114c40]   pixel_format=uyvy422  min s=1920x1080 fps=25 max s=1920x1080 fps=25
+[dshow @ 0000027277114c40]   vcodec=v210  min s=1920x1080 fps=25 max s=1920x1080 fps=25
+[dshow @ 0000027277114c40]  Pin \"Output1\" (alternative pin name \"1\")
+[dshow @ 0000027277114c40]   pixel_format=uyvy422  min s=1920x1080 fps=25 max s=1920x1080 fps=25
+[dshow @ 0000027277114c40]   vcodec=v210  min s=1920x1080 fps=25 max s=1920x1080 fps=25
+";
+
+    /// Game Capture HD60 S as printed, with `inf` minimums and 60.0002.
+    const HD60S: &str = "[dshow @ 000002d430dc4ec0] DirectShow video device options (from video devices)
+[dshow @ 000002d430dc4ec0]  Pin \"Video Capture\" (alternative pin name \"0\")
+[dshow @ 000002d430dc4ec0]   pixel_format=yuyv422  min s=1920x1080 fps=25 max s=1920x1080 fps=50
+[dshow @ 000002d430dc4ec0]   pixel_format=yuyv422  min s=1920x1080 fps=29.97 max s=1920x1080 fps=60.0002
+[dshow @ 000002d430dc4ec0]   pixel_format=yuyv422  min s=1920x1080 fps=inf max s=1920x1080 fps=25
+[dshow @ 000002d430dc4ec0]   pixel_format=yuv420p  min s=1920x1080 fps=inf max s=1920x1080 fps=25
+[dshow @ 000002d430dc4ec0]   pixel_format=bgr24  min s=1920x1080 fps=inf max s=1920x1080 fps=25
+[dshow @ 000002d430dc4ec0]   pixel_format=bgr0  min s=1920x1080 fps=inf max s=1920x1080 fps=25
+";
+
+    fn joined(log: &str, w: u32, h: u32, fps: f64) -> String {
+        args(log, w, h, fps, "").join(" ")
+    }
+
+    #[test]
+    fn the_real_blackmagic_list_has_one_mode_on_two_pins() {
+        let modes = parse_options(BLACKMAGIC);
+        assert_eq!(modes.len(), 2, "the second pin repeats the first");
+        assert_eq!(
+            joined(BLACKMAGIC, 1920, 1080, 25.0),
+            "-video_size 1920x1080 -framerate 25 -pixel_format uyvy422"
+        );
+        assert_eq!(
+            joined(BLACKMAGIC, 1920, 1080, 50.0),
+            "-video_size 1920x1080 -framerate 25 -pixel_format uyvy422"
+        );
+        let note = plan(&modes, want(1920, 1080, 50.0), "").note.unwrap();
+        assert!(note.contains("1920x1080 25 fps"), "{note}");
+        assert_eq!(plan(&modes, want(1920, 1080, 25.0), "").note, None);
+    }
+
+    #[test]
+    fn the_real_hd60s_list_reads_inf_as_a_range_and_60_0002_as_60() {
+        let modes = parse_options(HD60S);
+        assert_eq!(modes.len(), 6);
+        assert!(modes.iter().all(|m| m.fps_min.is_finite() && m.fps_max.is_finite()));
+        assert_eq!(modes[1].fps_max, 60.0);
+        assert_eq!((modes[2].fps_min, modes[2].fps_max), (1.0, 25.0));
+        assert_eq!(
+            joined(HD60S, 1920, 1080, 25.0),
+            "-video_size 1920x1080 -framerate 25 -pixel_format yuyv422"
+        );
+        assert_eq!(
+            joined(HD60S, 1920, 1080, 50.0),
+            "-video_size 1920x1080 -framerate 50 -pixel_format yuyv422"
+        );
+        assert_eq!(
+            joined(HD60S, 1920, 1080, 30.0),
+            "-video_size 1920x1080 -framerate 30 -pixel_format yuyv422"
+        );
+        for fps in [10.0, 25.0, 29.97, 50.0, 60.0, 120.0] {
+            let text = joined(HD60S, 1920, 1080, fps);
+            assert!(!text.contains("inf") && !text.contains("NaN"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_rate_with_no_top_is_not_a_mode() {
+        assert!(parse_options("pixel_format=yuyv422 min s=640x480 fps=inf max s=640x480 fps=inf").is_empty());
+        assert!(parse_options("pixel_format=yuyv422 min s=640x480 fps=NaN max s=640x480 fps=30").is_empty());
     }
 
     #[test]
