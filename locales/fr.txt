@@ -58,6 +58,7 @@ bars.starting = Démarrage…
 bars.stats_line = i/s : {ticks}   Rendu : {render} ms   Processeur LiveCraft : {me} %   Total : {total} %
 bars.machine_busy = Machine chargée
 bars.session_not_saved = Session non enregistrée
+bars.output_failed_tip = Ce message reste jusqu'à ce que l'enregistrement ou la diffusion reprenne.
 bars.session_not_saved_tip = Un autre LiveCraft ouvert garde la session : cette fenêtre ne l'écrase pas. Enregistrez votre projet avec Enregistrer sous. La session revient à cette fenêtre dès que l'autre se ferme.
 bars.nothing_to_capture = Rien à capturer
 bars.image_saved = Image enregistrée : {path}

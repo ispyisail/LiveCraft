@@ -58,6 +58,7 @@ bars.starting = Starting…
 bars.stats_line = fps: {ticks}   Render: {render} ms   LiveCraft CPU: {me} %   Total: {total} %
 bars.machine_busy = Machine overloaded
 bars.session_not_saved = Session not saved
+bars.output_failed_tip = This stays until recording or streaming starts again.
 bars.session_not_saved_tip = Another open LiveCraft holds the session: this window does not overwrite it. Save your project with Save as. The session comes back to this window as soon as the other one closes.
 bars.nothing_to_capture = Nothing to capture
 bars.image_saved = Image saved: {path}
