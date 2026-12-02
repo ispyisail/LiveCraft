@@ -379,7 +379,7 @@ impl App {
     fn tab_scripts(&mut self, ui: &mut egui::Ui, p: &mut Project) {
         ui.label(
             RichText::new(
-                "API.Function(\"Fade\",Input:=\"1\",Duration:=1000), Sleep(1000), For/Next, Do/Loop",
+                "API.Function(\"Fade\",Input:=\"1\",Duration:=1000), Sleep(1000), For/Next, Do/Loop. Rhai: cut(\"Camera\"), fade(1000), if program() == \"Stage\" { ... }",
             )
             .small()
             .color(DIM),
@@ -391,27 +391,47 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut s.name).desired_width(160.0));
                     if ui.button(t!("settings.run")).clicked() {
-                        run = Some(s.code.clone());
+                        run = Some(s.clone());
                     }
                     if ui.button(t!("settings.remove")).clicked() {
                         remove = Some(n);
                     }
+                    let label = |l| match l {
+                        ScriptLanguage::Lines => t!("settings.language_lines"),
+                        ScriptLanguage::Rhai => t!("settings.language_rhai"),
+                    };
+                    ui.label(RichText::new(t!("settings.script_language")).small().color(DIM));
+                    egui::ComboBox::from_id_salt(("script_language", n))
+                        .selected_text(label(s.language))
+                        .show_ui(ui, |ui| {
+                            for l in [ScriptLanguage::Lines, ScriptLanguage::Rhai] {
+                                ui.selectable_value(&mut s.language, l, label(l));
+                            }
+                        });
                 });
                 ui.add(
                     egui::TextEdit::multiline(&mut s.code).code_editor().desired_rows(5).desired_width(480.0),
                 );
+                // Rhai compiles in microseconds, so the editor can say what is wrong as it is typed.
+                if s.language == ScriptLanguage::Rhai
+                    && let Err(e) = crate::scripting::check(&s.code)
+                {
+                    ui.label(RichText::new(e).small().color(RED));
+                }
             });
         }
         if let Some(n) = remove {
             p.scripts.remove(n);
         }
-        if let Some(code) = run {
-            self.engine.run_script(code);
+        if let Some(script) = run
+            && let Err(e) = self.engine.start_script(&script)
+        {
+            self.engine.report_script_error(e);
         }
         ui.horizontal(|ui| {
             if ui.button(t!("settings.add_script")).clicked() {
                 let name = t!("settings.script_n", n = p.scripts.len() + 1);
-                p.scripts.push(Script { name, code: String::new() });
+                p.scripts.push(Script { name, code: String::new(), language: ScriptLanguage::Lines });
             }
             if ui.button(t!("settings.stop_all")).clicked() {
                 self.call("ScriptStopAll", &Args::new());

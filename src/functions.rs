@@ -429,11 +429,12 @@ impl Engine {
             }
             "ScriptStart" => {
                 let wanted = a.value.clone().unwrap_or_default();
-                let code = {
+                let script = {
                     let s = self.state.lock().unwrap();
-                    s.project.scripts.iter().find(|x| x.name == wanted).map(|x| x.code.clone())
+                    s.project.scripts.iter().find(|x| x.name == wanted).cloned()
                 };
-                self.run_script(code.ok_or(t!("functions.script_not_found"))?);
+                // A Rhai script that does not compile is an error here, with its line.
+                self.start_script(&script.ok_or(t!("functions.script_not_found"))?)?;
             }
             "ScriptStopAll" => {
                 self.script_stop.fetch_add(1, Ordering::Relaxed);

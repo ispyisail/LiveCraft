@@ -1395,6 +1395,16 @@ pub struct Shortcut {
 pub struct Script {
     pub name: String,
     pub code: String,
+    pub language: ScriptLanguage,
+}
+
+/// What a script is written in. Lines is the original format, so a project
+/// saved before the choice existed (no `language`) keeps running as it did.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ScriptLanguage {
+    #[default]
+    Lines,
+    Rhai,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]

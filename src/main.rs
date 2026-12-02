@@ -51,6 +51,7 @@ mod playout_tests;
 mod playtest;
 mod plugins;
 mod replay;
+mod scripting;
 mod secret;
 mod selftest;
 mod sets;

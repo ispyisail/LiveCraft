@@ -519,6 +519,41 @@ fn the_settings_show_and_switch_what_composes_the_picture() {
     end(h);
 }
 
+/// Each script picks its own language in the settings, and a Rhai script that
+/// does not compile says where, under its editor.
+#[test]
+fn a_script_is_switched_to_rhai_in_the_settings_and_shows_its_error() {
+    use crate::model::{Script, ScriptLanguage};
+    let mut p = small_project();
+    let lines = |name: &str, code: &str| Script {
+        name: name.into(),
+        code: code.into(),
+        language: ScriptLanguage::Lines,
+    };
+    p.scripts = vec![lines("Premier", "let b = ;"), lines("Second", "Cut")];
+    let mut h = desk(p);
+    h.state_mut().settings_open = true;
+    h.state_mut().settings_tab = 7;
+    h.run_steps(3);
+    assert_eq!(
+        h.query_all_by_label_contains("colonne 9").count(),
+        0,
+        "the line format is not checked as Rhai"
+    );
+    h.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
+    h.run_steps(3);
+    click(&mut h, "Rhai");
+    let scripts = project(&h).scripts;
+    assert_eq!(scripts[0].language, ScriptLanguage::Rhai);
+    assert_eq!(scripts[1].language, ScriptLanguage::Lines, "each script has its own choice");
+    assert_eq!(
+        h.query_all_by_label_contains("ligne 1, colonne 9").count(),
+        1,
+        "the error shows under the editor"
+    );
+    end(h);
+}
+
 /// A recording profile for editing is chosen from the recording settings,
 /// and hides the bitrate and container it sets itself.
 #[test]

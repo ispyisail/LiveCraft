@@ -114,6 +114,9 @@ pub struct Engine {
     /// The same failure, kept until recording or streaming starts again, so
     /// that it can still be read after the message has gone from the screen.
     pub output_failure: Mutex<Option<String>>,
+    /// Why a script stopped, for the window's message line. Kept apart from
+    /// `output_error` so the two never overwrite each other.
+    pub script_error: Mutex<Option<String>>,
     pub record_started: Mutex<Option<Instant>>,
     pub stream_started: Mutex<Option<Instant>>,
     pub(crate) repaint: Mutex<Option<eframe::egui::Context>>,
@@ -158,6 +161,7 @@ impl Engine {
             replay: Mutex::new(ReplayState::default()),
             output_error: Mutex::new(None),
             output_failure: Mutex::new(None),
+            script_error: Mutex::new(None),
             record_started: Mutex::new(None),
             stream_started: Mutex::new(None),
             repaint: Mutex::new(None),
