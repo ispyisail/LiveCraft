@@ -7,6 +7,7 @@ use crate::netvideo::{self, Alpha, Got, Library, Order, Picture, Sound};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 const DLL: &str = "Processing.NDI.Lib.x64.dll";
 
@@ -145,11 +146,14 @@ struct Finder(Instance);
 // SAFETY: an NDI finder may be used from any thread; this one is behind a lock.
 unsafe impl Send for Finder {}
 
-/// Names of the sources seen on the network, this computer's included. The
-/// finder stays up once made: sources announce themselves over time.
-pub fn sources() -> Result<Vec<String>, String> {
+/// The finder, started on first use and kept up: sources announce themselves
+/// over time, and a receiver given only a name may need it to find its source.
+static FINDER: Mutex<Option<Finder>> = Mutex::new(None);
+
+/// Sources seen on the network, this computer's included, as name and
+/// address. Starts the finder the first time.
+fn seen() -> Result<Vec<(String, Option<String>)>, String> {
     let api = api()?;
-    static FINDER: Mutex<Option<Finder>> = Mutex::new(None);
     let mut finder = FINDER.lock().unwrap();
     if finder.is_none() {
         let settings = FindCreate { show_local_sources: true, groups: null(), extra_ips: null() };
@@ -172,13 +176,44 @@ pub fn sources() -> Result<Vec<String>, String> {
     }
     // SAFETY: the runtime returned `count` sources at `list`.
     let found = unsafe { std::slice::from_raw_parts(list, count as usize) };
-    Ok(found
-        .iter()
-        .filter(|s| !s.name.is_null())
-        // SAFETY: names are NUL-terminated UTF-8 owned by the finder.
-        .map(|s| unsafe { CStr::from_ptr(s.name) }.to_string_lossy().into_owned())
-        .collect())
+    // SAFETY: names and addresses are NUL-terminated UTF-8 owned by the finder.
+    let text = |p: *const c_char| {
+        (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+    };
+    Ok(found.iter().filter_map(|s| Some((text(s.name)?, text(s.url).filter(|u| !u.is_empty())))).collect())
 }
+
+/// Names of the sources seen on the network, this computer's included. The
+/// finder stays up once made: sources announce themselves over time.
+pub fn sources() -> Result<Vec<String>, String> {
+    Ok(seen()?.into_iter().map(|(name, _)| name).collect())
+}
+
+/// The address of the source called `name`, waiting up to `wait` for it to
+/// be seen. `None` when it is not seen in time, or the finder can't start.
+fn address_of(name: &str, wait: Duration) -> Option<String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        // The lock is taken only for each look, so the source list in the
+        // window is never held up by this wait.
+        if let Some(found) = pick_address(&seen().ok()?, name) {
+            return Some(found);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// The address listed for `name`, if the source is there and has one.
+fn pick_address(seen: &[(String, Option<String>)], name: &str) -> Option<String> {
+    seen.iter().find(|(n, _)| n == name).and_then(|(_, url)| url.clone())
+}
+
+/// How long a new receiver waits for its source to be seen before it carries
+/// on with the name alone. It runs on the input's own thread.
+const FIND_WAIT: Duration = Duration::from_secs(5);
 
 pub struct Receiver {
     api: &'static Api,
@@ -192,9 +227,15 @@ impl Receiver {
     pub fn new(source: &str) -> Result<Self, String> {
         let api = api()?;
         let name = CString::new(source).map_err(|_| t!("ndi.bad_source_name"))?;
+        // A name alone is resolved by the runtime only while a finder runs,
+        // and on a network where computers are found through extra IPs rather
+        // than mDNS it may never be. So the finder is started here, not only
+        // when someone opens the source list, and the receiver is given the
+        // source's address when the finder sees it in time.
+        let url = address_of(source, FIND_WAIT).and_then(|u| CString::new(u).ok());
         let own = CString::new("LiveCraft").unwrap();
         let settings = RecvCreate {
-            source: Source { name: name.as_ptr(), url: null() },
+            source: Source { name: name.as_ptr(), url: url.as_ref().map_or(null(), |u| u.as_ptr()) },
             color_format: COLOR_RGBX_RGBA,
             bandwidth: BANDWIDTH_HIGHEST,
             allow_video_fields: false,
@@ -344,7 +385,64 @@ impl Drop for Sender {
 
 #[cfg(test)]
 mod tests {
-    use super::frame_size;
+    use super::*;
+    use crate::netvideo::{Receiver as _, Sender as _};
+
+    #[test]
+    fn a_source_is_given_the_address_the_finder_lists_for_it() {
+        let seen = vec![
+            ("PC (Display)".to_string(), Some("192.168.1.20:5961".to_string())),
+            ("PC (Camera)".to_string(), None),
+        ];
+        assert_eq!(pick_address(&seen, "PC (Display)").as_deref(), Some("192.168.1.20:5961"));
+        assert_eq!(pick_address(&seen, "PC (Camera)"), None, "listed without an address");
+        assert_eq!(pick_address(&seen, "PC"), None, "names are matched whole");
+        assert_eq!(pick_address(&seen, "Elsewhere (Display)"), None);
+    }
+
+    /// A receiver made straight away, as when a saved show opens, before
+    /// anyone has opened the source list, finds its source and gets pictures.
+    #[test]
+    fn a_receiver_made_before_the_source_list_is_opened_connects() {
+        if api().is_err() {
+            eprintln!("skipped: no NDI runtime on this computer");
+            return;
+        }
+        let name = format!("LiveCraft test {}", std::process::id());
+        let mut sender = Sender::new(&name).unwrap();
+        let picture = Frame::solid(64, 36, [200, 40, 40]);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let feeding = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    sender.video(&picture, 25);
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            })
+        };
+        // The runtime lists local sources as "COMPUTER (name)".
+        let host = std::env::var("COMPUTERNAME").unwrap_or_default().to_uppercase();
+        let full = format!("{host} ({name})");
+        let started = Instant::now();
+        let mut receiver = Receiver::new(&full).unwrap();
+        assert!(FINDER.lock().unwrap().is_some(), "the receiver started the finder");
+        let mut got = None;
+        while got.is_none() && started.elapsed() < Duration::from_secs(15) {
+            receiver.capture(200, &mut |g| {
+                if let Got::Picture(p) = g {
+                    got = Some((p.w, p.h));
+                }
+            });
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        feeding.join().unwrap();
+        assert_eq!(got, Some((64, 36)), "no picture from {full} in 15 s");
+        let address = address_of(&full, Duration::ZERO);
+        assert!(address.is_some(), "the finder lists {full} with an address");
+        eprintln!("{full} at {}", address.unwrap());
+        eprintln!("first picture after {:.1} s", started.elapsed().as_secs_f64());
+    }
 
     #[test]
     fn a_picture_with_a_wrong_stride_is_refused() {
