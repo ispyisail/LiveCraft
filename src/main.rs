@@ -111,19 +111,37 @@ fn main() -> eframe::Result {
     // same units, and the window, ffmpeg and the browser need their share.
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let _ = rayon::ThreadPoolBuilder::new().num_threads((cores / 2).max(2)).build_global();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("LiveCraft")
-            .with_inner_size([1600.0, 900.0])
-            .with_min_inner_size([1100.0, 640.0])
-            .with_maximized(true),
-        ..Default::default()
+    // The window is drawn with wgpu. Drawn with OpenGL, it kept ~50 MB more
+    // memory each minute it was shown (Windows, NVIDIA), outside anything the
+    // program allocates and with or without the mixer on the card; with wgpu
+    // it stays flat. OpenGL remains for a machine where wgpu cannot start.
+    let start = std::cell::RefCell::new(Some((screenshot, open, project, role)));
+    let window = |renderer| {
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("LiveCraft")
+                .with_inner_size([1600.0, 900.0])
+                .with_min_inner_size([1100.0, 640.0])
+                .with_maximized(true),
+            renderer,
+            ..Default::default()
+        };
+        eframe::run_native(
+            "LiveCraft",
+            options,
+            Box::new(|cc| {
+                let (screenshot, open, project, role) = start.borrow_mut().take().expect("one window");
+                Ok(Box::new(ui::App::new(cc, screenshot, open, project, lang, role)))
+            }),
+        )
     };
-    eframe::run_native(
-        "LiveCraft",
-        options,
-        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, screenshot, open, project, lang, role)))),
-    )
+    match window(eframe::Renderer::Wgpu) {
+        Err(eframe::Error::Wgpu(e)) if start.borrow().is_some() => {
+            eprintln!("wgpu: {e}; OpenGL");
+            window(eframe::Renderer::Glow)
+        }
+        done => done,
+    }
 }
 
 /// Releases ship two builds of the same program, as wider instructions make
