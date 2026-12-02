@@ -3,6 +3,7 @@
 //! output rate, so a paused file simply stops being read and costs no decoding.
 
 use crate::decode::{self, Hardware};
+use crate::deinterlace::Origin;
 use crate::frame::Frame;
 use crate::model::ListItem;
 use crate::sources::*;
@@ -235,11 +236,19 @@ fn play_once(
     let pipe = spec.pipe(rt.on_card.load(Ordering::Relaxed), w, h);
     let size = pipe.bytes(w, h);
     let frame_ms = 1000.0 / fps as f64;
-    let vf = if (spec.rate - 1.0).abs() < 0.001 {
-        fit_filter(w, h, fps, pipe)
-    } else {
-        format!("setpts=PTS/{},{}", spec.rate, fit_filter(w, h, fps, pipe))
+    // Only a plain file says how it is interlaced.
+    let origin = match spec.input_args.as_slice() {
+        [flag, path] if flag == "-i" => {
+            let look = decode::look(path);
+            Some(Origin::File {
+                order: look.as_ref().map(|l| l.order),
+                fps: look.as_ref().and_then(|l| l.fps),
+            })
+        }
+        _ => None,
     };
+    let fit = input_filter(w, h, fps, pipe, rt.deinterlace(), origin);
+    let vf = if (spec.rate - 1.0).abs() < 0.001 { fit } else { format!("setpts=PTS/{},{fit}", spec.rate) };
     let card = choice.now();
     let mut cmd = ffmpeg();
     if let Some(card) = card {

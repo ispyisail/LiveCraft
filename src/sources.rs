@@ -3,8 +3,9 @@
 //! are decoded by an ffmpeg process that already scales to the output size.
 
 use crate::decode::{self, Hardware};
+use crate::deinterlace::{self, Origin};
 use crate::frame::Frame;
-use crate::model::{Input, Kind, ListItem, TitleObject, TitleStyle};
+use crate::model::{Deinterlace, Input, Kind, ListItem, TitleObject, TitleStyle};
 use crate::netvideo::{self, Net};
 use crate::playout::{self, Playout};
 use crate::nv12::{Matrix, Nv12};
@@ -151,6 +152,8 @@ pub struct InputRt {
     source_size: AtomicU64,
     /// The mixer composes on the card: what a decoder started now pipes. See `Pipe`.
     pub(crate) on_card: AtomicBool,
+    /// The input's `Deinterlace` setting, as `deinterlace()` reads it.
+    deinterlace: AtomicU8,
     /// The RGBA made of the NV12 picture last asked for, for those who need it.
     converted: Mutex<Option<(Weak<Nv12>, Arc<Frame>)>>,
     pub seq: AtomicU64,
@@ -212,6 +215,7 @@ impl InputRt {
             matrix: AtomicU8::new(0),
             source_size: AtomicU64::new(0),
             on_card: AtomicBool::new(ON_CARD.load(Ordering::Relaxed)),
+            deinterlace: AtomicU8::new(0),
             converted: Mutex::new(None),
             seq: AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -293,6 +297,24 @@ impl InputRt {
     /// for the first pictures if its log is late.
     fn matrix(&self) -> Matrix {
         if self.matrix.load(Ordering::Relaxed) == 2 { Matrix::Bt601 } else { Matrix::Bt709 }
+    }
+
+    pub(crate) fn set_deinterlace(&self, d: Deinterlace) {
+        let n = match d {
+            Deinterlace::Auto => 0,
+            Deinterlace::On => 1,
+            Deinterlace::Off => 2,
+        };
+        self.deinterlace.store(n, Ordering::Relaxed);
+    }
+
+    /// What the input's setting was when its source started.
+    pub(crate) fn deinterlace(&self) -> Deinterlace {
+        match self.deinterlace.load(Ordering::Relaxed) {
+            1 => Deinterlace::On,
+            2 => Deinterlace::Off,
+            _ => Deinterlace::Auto,
+        }
     }
 
     pub fn seq(&self) -> u64 {
@@ -584,6 +606,29 @@ pub(crate) fn fit_filter(w: usize, h: usize, fps: u32, pipe: Pipe) -> String {
     format!("fps={fps},{}", fit_scale(w, h, pipe))
 }
 
+/// What an input's ffmpeg does to a picture: deinterlaces it when the
+/// input's setting and its source (`origin`) call for it, then fits it as
+/// `fit_filter` does. The deinterlacer comes first, as it needs the
+/// source's own fields: scaling or changing the rate would blur them.
+pub(crate) fn input_filter(
+    w: usize,
+    h: usize,
+    fps: u32,
+    pipe: Pipe,
+    setting: Deinterlace,
+    origin: Option<Origin>,
+) -> String {
+    with_deinterlace(fit_filter(w, h, fps, pipe), fps, setting, origin)
+}
+
+/// `fit` with the deinterlacer the setting asks for in front of it.
+pub(crate) fn with_deinterlace(fit: String, fps: u32, setting: Deinterlace, origin: Option<Origin>) -> String {
+    match origin.and_then(|o| deinterlace::filter(setting, o, fps)) {
+        Some(d) => format!("{d},{fit}"),
+        None => fit,
+    }
+}
+
 /// Fits a picture into `w`×`h` without touching its timing. NV12 stays in
 /// the matrix of the source (read from the log, see `Matrix`), brought to
 /// limited range: ffmpeg then only repacks it, where a conversion to another
@@ -631,6 +676,7 @@ pub fn start_seeded(
     } else {
         InputRt::new(has_audio, !waits)
     };
+    rt.set_deinterlace(input.deinterlace);
     *rt.frame.lock().unwrap() = seed.map(InputPicture::Rgba);
     if let Some(r) = resume {
         if waits {
@@ -701,9 +747,15 @@ fn run(rt: Arc<InputRt>, kind: Kind, w: usize, h: usize, fps: u32, hardware: boo
             let enabled: Vec<ListItem> = items.into_iter().filter(|i| i.enabled).collect();
             playback::run_list(&rt, enabled, auto_next, looped, shuffle, w, h, fps, card);
         }
-        Kind::Camera { device, .. } => {
-            run_capture(&rt, crate::platform::camera_input(&device), w, h, fps, None)
-        }
+        Kind::Camera { device, .. } => run_capture_as(
+            &rt,
+            crate::platform::camera_input(&device),
+            w,
+            h,
+            fps,
+            None,
+            Some(Origin::Capture),
+        ),
         Kind::Network { url, buffer_ms } => {
             let mut args: Vec<String> = Vec::new();
             if url.starts_with("rtsp://") {
@@ -714,7 +766,7 @@ fn run(rt: Arc<InputRt>, kind: Kind, w: usize, h: usize, fps: u32, hardware: boo
             }
             args.extend(live_probe().map(String::from));
             args.extend(["-i".into(), url]);
-            run_capture(&rt, args, w, h, fps, card);
+            run_capture_as(&rt, args, w, h, fps, card, Some(Origin::Stream));
         }
         Kind::Ndi { source } => netvideo::run_input(&rt, Net::Ndi, &source, w, h),
         Kind::Omt { source } => netvideo::run_input(&rt, Net::Omt, &source, w, h),
@@ -1207,6 +1259,20 @@ pub(crate) fn run_capture(
     fps: u32,
     card: Option<Hardware>,
 ) {
+    run_capture_as(rt, input_args, w, h, fps, card, None);
+}
+
+/// `run_capture` for a source that may be interlaced: `origin` says how
+/// its pictures can be told so (see `deinterlace`); none leaves them alone.
+pub(crate) fn run_capture_as(
+    rt: &Arc<InputRt>,
+    input_args: Vec<String>,
+    w: usize,
+    h: usize,
+    fps: u32,
+    card: Option<Hardware>,
+    origin: Option<Origin>,
+) {
     let pipe = Pipe::live(rt.on_card.load(Ordering::Relaxed), w, h);
     let size = pipe.bytes(w, h);
     let mut state = CardState::new(card.is_some());
@@ -1225,11 +1291,15 @@ pub(crate) fn run_capture(
             p.lock().unwrap().reset();
             rt.audio.as_ref().inspect(|r| r.clear());
         }
-        if timed {
+        let vf = if timed {
             let fit = format!("fps={fps}:start_time=0,{}", fit_scale(w, h, pipe));
-            cmd.args(["-map", "0:v:0", "-vf", &fit, "-fps_mode", "cfr"]);
+            with_deinterlace(fit, fps, rt.deinterlace(), origin)
         } else {
-            cmd.args(["-map", "0:v:0", "-vf", &fit_filter(w, h, fps, pipe)]);
+            input_filter(w, h, fps, pipe, rt.deinterlace(), origin)
+        };
+        cmd.args(["-map", "0:v:0", "-vf", &vf]);
+        if timed {
+            cmd.args(["-fps_mode", "cfr"]);
         }
         cmd.args(["-f", "rawvideo", "-pix_fmt", pipe.pix_fmt(), "pipe:1"]);
         // Sound leaves over a local socket: stdout already carries pictures.
@@ -1443,13 +1513,58 @@ mod tests {
 
     /// What is piped follows what composes: NV12 only on the card, and only
     /// for even sizes. A running source is told when that changes.
+    /// How much a picture's lines disagree with their neighbours: what combing adds.
+    fn comb(n: &Nv12) -> f64 {
+        let y = &n.data[..n.w * n.h];
+        let mut sum = 0u64;
+        for r in 1..n.h - 1 {
+            for x in 0..n.w {
+                let (a, b, c) =
+                    (y[(r - 1) * n.w + x] as i32, y[r * n.w + x] as i32, y[(r + 1) * n.w + x] as i32);
+                sum += (2 * b - a - c).unsigned_abs() as u64;
+            }
+        }
+        sum as f64 / ((n.h - 2) * n.w) as f64
+    }
+
+    /// The combing of a picture from a camera that gives interlaced pictures with no flag
+    /// (as DirectShow does), through the real capture loop.
+    fn camera_comb(setting: Deinterlace) -> f64 {
+        let rt = InputRt::new(false, true);
+        rt.on_card.store(true, Ordering::Relaxed);
+        rt.set_deinterlace(setting);
+        let worker = rt.clone();
+        let source = "testsrc2=s=640x360:r=50,tinterlace=mode=interleave_top,setfield=mode=prog";
+        let args = ["-f", "lavfi", "-i", source].iter().map(|s| s.to_string()).collect();
+        thread::spawn(move || run_capture_as(&worker, args, 640, 360, 25, None, Some(Origin::Capture)));
+        wait_for("pictures from the camera", || rt.seq() >= 30);
+        let Some(InputPicture::Nv12(n)) = rt.latest_picture() else { panic!("not NV12") };
+        let c = comb(&n);
+        rt.shutdown();
+        c
+    }
+
+    /// An interlaced camera shows combs unless deinterlaced, and the setting is read when its
+    /// source starts.
+    #[test]
+    fn a_camera_input_is_deinterlaced_by_its_setting() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let (off, auto, on) =
+            (camera_comb(Deinterlace::Off), camera_comb(Deinterlace::Auto), camera_comb(Deinterlace::On));
+        eprintln!("comb: off {off:.2}, auto {auto:.2}, on {on:.2}");
+        assert!(auto < 0.6 * off, "auto {auto} against off {off}");
+        assert!(on < 0.6 * off, "on {on} against off {off}");
+    }
+
     #[test]
     fn nv12_is_piped_only_while_the_card_composes() {
         assert_eq!(Pipe::live(true, 1920, 1080), Pipe::Nv12);
         assert_eq!(Pipe::live(false, 1920, 1080), Pipe::Rgba, "the processor composes RGBA");
         assert_eq!(Pipe::live(true, 1921, 1080), Pipe::Rgba, "no whole chroma blocks");
-        let opaque = decode::Look { opaque: true };
-        let alpha = decode::Look { opaque: false };
+        let opaque = decode::Look { opaque: true, order: crate::deinterlace::FieldOrder::Unknown, fps: None };
+        let alpha = decode::Look { opaque: false, order: crate::deinterlace::FieldOrder::Unknown, fps: None };
         assert_eq!(Pipe::file(true, Some(&opaque), 640, 360), Pipe::Nv12);
         assert_eq!(Pipe::file(false, Some(&opaque), 640, 360), Pipe::Rgba);
         assert_eq!(Pipe::file(true, Some(&alpha), 640, 360), Pipe::Rgba);
