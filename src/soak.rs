@@ -325,8 +325,13 @@ impl Feed {
         Self {
             frames,
             dropped: total(|e| e.dropped.load(Ordering::Relaxed)),
-            video_s: frames as f64 / fps / list.len().max(1) as f64,
-            audio_s: total(|e| e.audio_sent.load(Ordering::Relaxed)) as f64 / rate,
+            // What each file holds, not what was handed over: a tick that
+            // went missing is repeated in the file, but never counted by
+            // `frames`, which made video seem to fall behind its sound.
+            video_s: total(|e| e.video_written.load(Ordering::Relaxed)) as f64
+                / fps
+                / list.len().max(1) as f64,
+            audio_s: total(|e| e.audio_written.load(Ordering::Relaxed)) as f64 / rate,
             audio_lost_s: total(|e| e.audio_dropped.load(Ordering::Relaxed)) as f64 / rate,
             wall_s: list.first().and_then(file_start).map_or(0.0, |b| b.elapsed().as_secs_f64()),
         }

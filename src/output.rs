@@ -95,6 +95,12 @@ pub struct Encoder {
     pub audio_dropped: AtomicU64,
     /// Pictures written again for periods no new one arrived in time for.
     pub repeated: Arc<AtomicU64>,
+    /// Pictures in the file so far, repeats included, and sound frames per
+    /// channel, silence included: what the file holds, whereas `sent` and
+    /// `audio_sent` count what was handed over, and so fall apart from it
+    /// as ticks go missing.
+    pub video_written: Arc<AtomicU64>,
+    pub audio_written: Arc<AtomicU64>,
     /// Pictures of a stream cut after a long stall, with as much sound.
     pub cut: Arc<AtomicU64>,
     /// What finishing added for picture and sound to end together.
@@ -507,6 +513,8 @@ impl Encoder {
         // one a frame earlier than its sound.
         let began = Arc::new(AtomicU64::new(NOT_YET));
         let repeated = Arc::new(AtomicU64::new(0));
+        let video_written = Arc::new(AtomicU64::new(0));
+        let audio_written = Arc::new(AtomicU64::new(0));
         let cut = Arc::new(AtomicU64::new(0));
         // Time cut from a stream's pictures, which its sound loses as well.
         let cut_ns = Arc::new(AtomicU64::new(0));
@@ -523,6 +531,7 @@ impl Encoder {
         let (vtx, vrx) = sync_channel::<(u64, Picture)>(6);
         let (fail, start, again, fps) = (failed.clone(), began.clone(), repeated.clone(), s.fps);
         let (taken, dropped_time, cut_count) = (pictures.clone(), cut_ns.clone(), cut.clone());
+        let in_file = video_written.clone();
         let end = Arc::new(End::new());
         let ending = end.clone();
         let picture_writer = thread::spawn(move || {
@@ -563,6 +572,7 @@ impl Encoder {
                     taken.lock().unwrap().push(clock::instant(fill_at));
                 }
                 again.fetch_add(gap, Ordering::Relaxed);
+                in_file.store(line.written(), Ordering::Relaxed);
                 if closing.is_some() {
                     ending.pictures.store(true, Ordering::Release);
                     continue;
@@ -580,6 +590,7 @@ impl Encoder {
         let (atx, arx) = sync_channel::<(u64, Vec<i16>)>(100);
         let (fail, start, dropped_time, ending) =
             (failed.clone(), began.clone(), cut_ns.clone(), end.clone());
+        let in_file = audio_written.clone();
         let sound = thread::spawn(move || {
             let _ = listener.set_nonblocking(true);
             let deadline = Instant::now() + Duration::from_secs(15);
@@ -621,6 +632,7 @@ impl Encoder {
                     fail.store(true, Ordering::Relaxed);
                     return None;
                 }
+                in_file.store(line.written(), Ordering::Relaxed);
                 if line.written() >= limit {
                     ending.sound.store(true, Ordering::Release);
                 }
@@ -647,6 +659,8 @@ impl Encoder {
             audio_sent: AtomicU64::new(0),
             audio_dropped: AtomicU64::new(0),
             repeated,
+            video_written,
+            audio_written,
             cut,
             padded: Arc::new(Mutex::new(None)),
             failed,
@@ -1348,6 +1362,8 @@ mod tests {
             audio_sent: AtomicU64::new(0),
             audio_dropped: AtomicU64::new(0),
             repeated: Arc::default(),
+            video_written: Arc::default(),
+            audio_written: Arc::default(),
             cut: Arc::default(),
             padded: Arc::default(),
             failed: Arc::default(),
@@ -1405,5 +1421,169 @@ mod tests {
         assert_eq!(finished.recv_timeout(Duration::from_secs(60)), Ok(false));
         let ends = Padding { pictures: 30, samples: 0, picture_end: 9.0, sound_end: 10.0 };
         assert_eq!(*padded.lock().unwrap(), Some(ends));
+    }
+
+    /// The end of each stream of a file, in seconds: (picture, sound).
+    fn stream_ends(path: &str) -> (f64, f64) {
+        let out = Command::new(crate::ffmpeg::program("ffprobe"))
+            .args(["-v", "error", "-show_entries", "packet=stream_index,pts_time,duration_time"])
+            .args(["-of", "csv=p=0"])
+            .arg(path)
+            .output()
+            .unwrap();
+        let mut ends = [0.0f64; 2];
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let f: Vec<f64> = line.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            if let [i, pts, dur] = f[..] {
+                let end = &mut ends[(i as usize).min(1)];
+                *end = end.max(pts + dur);
+            }
+        }
+        (ends[0], ends[1])
+    }
+
+    /// What a recording of a show with missed ticks came to.
+    struct Recorded {
+        /// Sound minus picture, in seconds, in the file's own counters and in
+        /// those of what was handed over, sampled twice a second.
+        in_file: Vec<f64>,
+        handed_over: Vec<f64>,
+        /// The end of the file's picture and sound, from ffprobe.
+        file: (f64, f64),
+        padded: Option<Padding>,
+        repeated: u64,
+    }
+
+    /// Records `seconds` of a show whose ticks go missing: one stall of
+    /// 200 ms and then a single tick now and then.
+    fn recording_with_misses(path: &str, seconds: f64) -> Recorded {
+        let (w, h, fps) = (160, 90, 30u32);
+        let target = Target::File { path: path.into(), split_minutes: 0 };
+        let spec = Spec {
+            label: "test".into(),
+            target,
+            codec: "libx264".into(),
+            w,
+            h,
+            fps,
+            kbps: 1000,
+            audio_kbps: 64,
+            audio: AudioPick::MASTER,
+        };
+        let encoder = Encoder::start(spec).unwrap();
+        let picture = Arc::new(Frame::new(w, h));
+        let block = vec![0i16; 2 * 960];
+        let (block_ns, frame_ns) = (clock::NS / 50, clock::NS / fps as u64);
+        let begin = clock::now();
+        let (mut sound_at, mut tick) = (begin, 0u64);
+        let mut ready: Option<u64> = None;
+        let gave_up = Instant::now() + Duration::from_secs(30);
+        let stall_after = (seconds * 0.4 * fps as f64) as u64;
+        let stall_ticks = (0.2 * fps as f64).ceil() as u64;
+        let total = (seconds * fps as f64) as u64;
+        let (mut in_file, mut handed_over) = (Vec::new(), Vec::new());
+        let rate = AUDIO_RATE as f64;
+        let mut stopped = false;
+        // Ticks go from the start, and nothing is lost before the file begins.
+        loop {
+            assert!(Instant::now() < gave_up, "ffmpeg never became ready");
+            let now = clock::now();
+            // Sound is made ahead of its time, as the sound loop does.
+            while sound_at <= now + block_ns {
+                encoder.push_audio(block.clone(), sound_at);
+                sound_at += block_ns;
+            }
+            let due = begin + tick * frame_ns;
+            if now >= due {
+                // The show starts losing ticks once the file has caught up with
+                // its start, which a busy machine can delay by seconds.
+                let video = encoder.video_written.load(Ordering::Relaxed) as f64 / fps as f64;
+                let sound = encoder.audio_written.load(Ordering::Relaxed) as f64 / AUDIO_RATE as f64;
+                // Sound is made up to one block ahead, so the two settle up to
+                // a frame and a block apart.
+                let settled = 1.0 / fps as f64 + block_ns as f64 / clock::NS as f64;
+                if ready.is_none() && video > 0.0 && (sound - video).abs() < settled {
+                    ready = Some(tick);
+                }
+                let n = ready.map(|from| tick - from);
+                if n.is_some_and(|n| n >= total) && !stopped {
+                    encoder.stop();
+                    stopped = true;
+                }
+                if stopped && encoder.ended() {
+                    break;
+                }
+                let missed = !stopped
+                    && n.is_some_and(|n| (n >= stall_after && n < stall_after + stall_ticks) || n % 37 == 20);
+                if !missed {
+                    encoder.push_video(picture.clone(), due);
+                }
+                // From the stall on, every half second until the end.
+                if let Some(n) = n
+                    && !stopped
+                    && n >= stall_after
+                    && n % (fps as u64 / 2) == 0
+                {
+                    let (vw, aw) = (&encoder.video_written, &encoder.audio_written);
+                    let (vs, as_) = (&encoder.sent, &encoder.audio_sent);
+                    in_file.push(
+                        aw.load(Ordering::Relaxed) as f64 / rate
+                            - vw.load(Ordering::Relaxed) as f64 / fps as f64,
+                    );
+                    handed_over.push(
+                        as_.load(Ordering::Relaxed) as f64 / rate
+                            - vs.load(Ordering::Relaxed) as f64 / fps as f64,
+                    );
+                }
+                tick += 1;
+            }
+            assert!(Instant::now() < gave_up + Duration::from_secs(60), "the recording never ended");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (padded, repeated) = (encoder.padded.clone(), encoder.repeated.load(Ordering::Relaxed));
+        assert!(encoder.finish(Duration::from_secs(10)));
+        let padded = *padded.lock().unwrap();
+        Recorded { in_file, handed_over, file: stream_ends(path), padded, repeated }
+    }
+
+    /// Ticks that go missing, a long stall and then single ones, are repeated
+    /// in the file: the file's picture keeps pace with its sound all through,
+    /// and not only once stopping evens them. What was handed over (the
+    /// soak's old figures) falls behind by each missed picture, though the
+    /// file does not.
+    #[test]
+    fn a_recording_stays_in_step_through_missed_ticks() {
+        let dir = std::env::temp_dir().join("livecraft-sync");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("missed.mp4");
+        let r = recording_with_misses(path.to_str().unwrap(), 14.0);
+        let frame = 1.0 / 30.0;
+        // Sampled from the stall on, every half second until the stop.
+        assert!(r.in_file.len() >= 15, "{} samples", r.in_file.len());
+        // A starved machine can hold ffmpeg back from reading for a while, which
+        // delays the picture without a missed tick being at fault: the last
+        // five seconds, long after the stall and many misses on, must be in step.
+        let settled = &r.in_file[r.in_file.len() - 10..];
+        let worst = settled.iter().fold(0.0f64, |m, g| m.max(g.abs()));
+        let (before, after) = (r.handed_over[0], *r.handed_over.last().unwrap());
+        eprintln!(
+            "sound minus picture: in the file at most {worst:.3} s, over {} samples; handed over {before:.3} s then {after:.3} s; {} pictures repeated; ends {:?}",
+            r.in_file.len(),
+            r.repeated,
+            r.file
+        );
+        // The counters are read between ticks, with sound made up to one
+        // 20 ms block ahead: a frame and a block apart is in step. A lost tick
+        // would add a whole frame for each of the misses, and keep growing.
+        assert!(
+            worst <= frame + 0.020 + 0.001,
+            "picture off its sound by {worst:.3} s mid-recording: {:.3?}",
+            r.in_file
+        );
+        assert!(after - before > 2.0 * frame, "the missed ticks did not show in what was handed over");
+        let (v, a) = r.file;
+        assert!((v - a).abs() <= frame + 0.001, "file picture {v:.3} s, sound {a:.3} s");
+        let pad = r.padded.expect("the ends were not evened");
+        assert!(pad.pictures <= 1 && pad.samples <= 1600, "stopping had to add {pad:?}");
     }
 }
