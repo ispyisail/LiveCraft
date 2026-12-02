@@ -18,7 +18,7 @@ fn card() -> Option<gpu::Painter> {
 
 fn on_card(painter: gpu::Painter) -> Mixer {
     Mixer {
-        gpu: Some(Box::new(OnGpu { painter, pics: Pictures::default(), program: None })),
+        gpu: Some(Box::new(OnGpu { painter, pics: Pictures::default(), program: None, program_nv12: false })),
         ..Mixer::default()
     }
 }
@@ -223,7 +223,7 @@ fn assert_close(what: &str, cpu: &Frame, gpu: &Frame) {
 }
 
 fn program(m: &mut Mixer, c: &Ctx) -> Frame {
-    m.compose_program(c).or_else(|| m.collect_program(c)).unwrap()
+    m.compose_program(c, false).or_else(|| m.collect_program(c).map(|(f, _)| f)).unwrap()
 }
 
 #[test]
@@ -326,7 +326,7 @@ fn the_processor_composes_until_the_card_is_open() {
     let mut m = Mixer::default();
     assert_eq!(m.choose_painter(true, || None), Some(Compositor::Starting));
     assert!(m.gpu.is_none() && !m.gpu_refused, "the card is still awaited");
-    let meanwhile = m.compose_program(&c).expect("composed at once by the processor");
+    let meanwhile = m.compose_program(&c, false).expect("composed at once by the processor");
     let Some(painter) = card() else { return };
     assert!(matches!(m.choose_painter(true, || Some(Ok(painter))), Some(Compositor::Gpu(_))));
     assert!(m.gpu.is_some());
@@ -398,9 +398,9 @@ fn a_card_given_up_leaves_the_rest_of_the_tick_to_the_processor() {
     let mut cpu = Mixer::default();
     let (out, preview) = (program(&mut cpu, &c), cpu.picture(ALL_SETTINGS, &c, 0).unwrap());
     let mut m = on_card(gpu::Painter::open_alone(true).expect("a card of its own"));
-    assert!(m.compose_program(&c).is_none(), "on its way back from the card");
+    assert!(m.compose_program(&c, false).is_none(), "on its way back from the card");
     m.gpu.as_ref().unwrap().painter.give_up("ne répond plus");
-    let back = m.collect_program(&c).unwrap();
+    let back = m.collect_program(&c).unwrap().0;
     assert!(m.gpu.is_none(), "the card is left at once");
     assert!(back.data == out.data, "the output is made again by the processor");
     assert!(m.picture(ALL_SETTINGS, &c, 0).unwrap().data == preview.data);
@@ -414,10 +414,10 @@ fn a_card_given_up_leaves_the_rest_of_the_tick_to_the_processor() {
     // Found gone by the preview while the output is on its way back: the
     // output still comes, made by the processor.
     let mut m = on_card(gpu::Painter::open_alone(true).expect("a card of its own"));
-    assert!(m.compose_program(&c).is_none());
+    assert!(m.compose_program(&c, false).is_none());
     m.gpu.as_ref().unwrap().painter.give_up("perdue");
     assert!(m.picture(ALL_SETTINGS, &c, 0).unwrap().data == preview.data);
-    assert!(m.collect_program(&c).expect("the output of this tick").data == out.data);
+    assert!(m.collect_program(&c).expect("the output of this tick").0.data == out.data);
     assert!(m.collect_program(&c).is_none(), "owed once only");
 }
 
@@ -589,9 +589,9 @@ fn mixer_cost() {
                         }
                         let plan = d.state.plan(Instant::now(), Vec::new());
                         let c = Ctx { plan: &plan, rts: &d.rts };
-                        let out = m.compose_program(&c);
+                        let out = m.compose_program(&c, false);
                         let preview = m.picture(10, &c, 0);
-                        let out = out.or_else(|| m.collect_program(&c));
+                        let out = out.or_else(|| m.collect_program(&c).map(|(f, _)| f));
                         assert!(out.is_some() && preview.is_some());
                         m.pool.extend(out.map(Arc::new));
                     }
@@ -748,4 +748,35 @@ fn process_cpu() -> Duration {
     unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) };
     let n = |f: &FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
     Duration::from_nanos((n(&k) + n(&u)) * 100)
+}
+
+/// The card's NV12 is the processor's, which is what the encoders were given
+/// as RGBA before: a colour matrix or range slip shows at once.
+#[test]
+fn the_card_makes_the_same_nv12_as_the_processor() {
+    let Some(mut p) = card() else { return };
+    let (w, h) = (96, 54);
+    let mut f = picture(w, h, 3, false);
+    // Pure colours and the extremes, where a range or matrix slip is largest.
+    for (n, rgb) in
+        [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0], [255, 255, 0]].iter().enumerate()
+    {
+        for y in 0..4 {
+            for x in 0..4 {
+                let i = (y * w + n * 4 + x) * 4;
+                f.data[i..i + 3].copy_from_slice(rgb);
+            }
+        }
+    }
+    let src = p.source(Arc::new(f));
+    let c = p.canvas_from(&src);
+    let back = p.start_readback_nv12(c);
+    let (mut rgba, mut on_card) = (Frame::new(1, 1), Nv12::new(1, 1));
+    p.finish_readback_nv12(back, &mut rgba, &mut on_card);
+    assert_eq!(p.failed(), None);
+    let mut reference = Nv12::new(1, 1);
+    Nv12::from_rgba(&rgba, &mut reference);
+    assert_eq!((on_card.w, on_card.h, on_card.data.len()), (w, h, w * h * 3 / 2));
+    let worst = on_card.data.iter().zip(&reference.data).map(|(a, b)| (*a as i32 - *b as i32).abs()).max();
+    assert!(worst.unwrap_or(0) <= 1, "largest difference {worst:?}");
 }

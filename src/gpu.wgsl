@@ -369,3 +369,45 @@ fn fs_mask(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let m = texel(c, x, y).r;
     return put(scaled(texel(a, x, y), f32(m) / 255.0));
 }
+
+// NV12 for the encoders, as `nv12.rs` does it, sum for sum. Each pixel written
+// holds four bytes of a plane, so the targets are a quarter as wide as the
+// picture.
+fn level(k: vec3<i32>, rgb: vec3<i32>, base: i32) -> f32 {
+    let v = (dot(k, rgb) + (base << 16u) + (1 << 15u)) >> 16u;
+    return f32(clamp(v, 0, 255)) / 255.0;
+}
+
+fn rgb_at(x: i32, y: i32) -> vec3<i32> {
+    return vec3<i32>(texel(a, x, y).rgb);
+}
+
+// Four luma values: the pixels 4x..4x+3 of row y.
+@fragment
+fn fs_luma(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let x = i32(pos.x) * 4;
+    let y = i32(pos.y);
+    let k = vec3<i32>(11966, 40254, 4064);
+    return vec4<f32>(
+        level(k, rgb_at(x, y), 16),
+        level(k, rgb_at(x + 1, y), 16),
+        level(k, rgb_at(x + 2, y), 16),
+        level(k, rgb_at(x + 3, y), 16),
+    );
+}
+
+fn block_mean(x: i32, y: i32) -> vec3<i32> {
+    return (rgb_at(x, y) + rgb_at(x + 1, y) + rgb_at(x, y + 1) + rgb_at(x + 1, y + 1) + vec3<i32>(2)) >> vec3<u32>(2u);
+}
+
+// Two blue and red pairs: the 2x2 blocks at columns 4x and 4x+2 of rows 2y, 2y+1.
+@fragment
+fn fs_chroma(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let x = i32(pos.x) * 4;
+    let y = i32(pos.y) * 2;
+    let ku = vec3<i32>(-6596, -22189, 28784);
+    let kv = vec3<i32>(28784, -26145, -2639);
+    let m0 = block_mean(x, y);
+    let m1 = block_mean(x + 2, y);
+    return vec4<f32>(level(ku, m0, 128), level(kv, m0, 128), level(ku, m1, 128), level(kv, m1, 128));
+}

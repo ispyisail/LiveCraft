@@ -8,6 +8,8 @@ use crate::engine::*;
 use crate::frame::Frame;
 use crate::gpu;
 use crate::model::*;
+use crate::nv12::{self, Nv12};
+use crate::output::Encoder;
 use crate::sets;
 use crate::sources::InputRt;
 use crate::text;
@@ -136,11 +138,16 @@ struct OnGpu {
     painter: gpu::Painter,
     pics: Pictures<gpu::Painter>,
     program: Option<gpu::Readback>,
+    /// The picture on its way back brings its NV12 planes.
+    program_nv12: bool,
 }
 
 #[derive(Default)]
 struct Mixer {
     pool: Vec<Arc<Frame>>,
+    /// The program in NV12 for the encoders, made once for each picture.
+    nv12: Option<(Arc<Frame>, Arc<Nv12>)>,
+    nv12_pool: Vec<Arc<Nv12>>,
     last_sig: u64,
     cpu: Cpu,
     pics: Pictures<Cpu>,
@@ -266,7 +273,12 @@ impl Mixer {
                 self.last_sig = 0;
                 self.preview_sig = 0;
                 let name = painter.adapter_name().to_string();
-                self.gpu = Some(Box::new(OnGpu { painter, pics: Pictures::default(), program: None }));
+                self.gpu = Some(Box::new(OnGpu {
+                    painter,
+                    pics: Pictures::default(),
+                    program: None,
+                    program_nv12: false,
+                }));
                 Some(Compositor::Gpu(name))
             }
             Some(Err(why)) => {
@@ -303,12 +315,17 @@ impl Mixer {
     /// Composes the output picture. From the processor it is ready at once;
     /// from the graphics card it comes back with `collect_program`, its copy
     /// running meanwhile.
-    fn compose_program(&mut self, c: &Ctx) -> Option<Frame> {
+    fn compose_program(&mut self, c: &Ctx, nv12: bool) -> Option<Frame> {
         let (w, h) = (c.plan.snap.w, c.plan.snap.h);
         if let Some(g) = &mut self.gpu {
             let mut out = g.painter.canvas(w, h);
             g.pics.compose(&mut g.painter, c, &mut out);
-            g.program = Some(g.painter.start_readback(out));
+            g.program_nv12 = nv12 && nv12::fits(w, h);
+            g.program = Some(if g.program_nv12 {
+                g.painter.start_readback_nv12(out)
+            } else {
+                g.painter.start_readback(out)
+            });
             return None;
         }
         let mut out = self.take_buffer(w, h);
@@ -318,20 +335,65 @@ impl Mixer {
 
     /// The output picture back from the card. Had the card been left on the
     /// way, the processor composes it again at once.
-    fn collect_program(&mut self, c: &Ctx) -> Option<Frame> {
+    fn collect_program(&mut self, c: &Ctx) -> Option<(Frame, Option<Nv12>)> {
         let back = self.gpu.as_mut().and_then(|g| g.program.take());
         if back.is_none() && !std::mem::take(&mut self.program_owed) {
             return None;
         }
-        let mut out = self.take_buffer(c.plan.snap.w, c.plan.snap.h);
+        let (w, h) = (c.plan.snap.w, c.plan.snap.h);
+        let mut out = self.take_buffer(w, h);
+        let mut nv = None;
+        let wants = back.is_some() && self.gpu.as_ref().is_some_and(|g| g.program_nv12);
+        let spare = wants.then(|| self.take_nv12(w, h));
         if let (Some(back), Some(g)) = (back, &mut self.gpu) {
-            g.painter.finish_readback(back, &mut out);
+            if let Some(mut n) = spare {
+                g.painter.finish_readback_nv12(back, &mut out, &mut n);
+                nv = Some(n);
+            } else {
+                g.painter.finish_readback(back, &mut out);
+            }
         }
         if self.gpu.is_none() || self.leave_failed_card() {
             self.program_owed = false;
             self.pics.compose(&mut self.cpu, c, &mut out);
+            nv = None;
         }
-        Some(out)
+        Some((out, nv))
+    }
+
+    /// The program as NV12, from the card when it came with the picture,
+    /// else made here, once for each picture.
+    fn program_nv12(&mut self, out: &Arc<Frame>) -> Option<Arc<Nv12>> {
+        if !nv12::fits(out.w, out.h) {
+            return None;
+        }
+        if let Some((from, n)) = &self.nv12
+            && Arc::ptr_eq(from, out)
+        {
+            return Some(n.clone());
+        }
+        let mut n = self.take_nv12(out.w, out.h);
+        Nv12::from_rgba(out, &mut n);
+        let n = Arc::new(n);
+        self.keep_nv12(out.clone(), n.clone());
+        Some(n)
+    }
+
+    /// A retired NV12 picture nobody reads any more, else a fresh one.
+    fn take_nv12(&mut self, w: usize, h: usize) -> Nv12 {
+        self.nv12_pool.retain(|a| (a.w, a.h) == (w, h));
+        self.nv12_pool
+            .iter()
+            .position(|a| Arc::strong_count(a) == 1)
+            .and_then(|i| Arc::try_unwrap(self.nv12_pool.swap_remove(i)).ok())
+            .unwrap_or_else(|| Nv12::new(w, h))
+    }
+
+    fn keep_nv12(&mut self, from: Arc<Frame>, n: Arc<Nv12>) {
+        if let Some((_, old)) = self.nv12.replace((from, n)) {
+            self.nv12_pool.push(old);
+        }
+        self.nv12_pool.truncate(4);
     }
 
     /// Gives each Video Delay its source's finished picture for the tick
@@ -994,21 +1056,35 @@ impl Engine {
         }
         m.last_sig = sig;
 
-        if let Some(out) = m.compose_program(c) {
-            self.publish_program(m, out);
+        if let Some(out) = m.compose_program(c, self.nv12_wanted()) {
+            self.publish_program(m, out, None);
         }
         true
     }
 
     /// Waits for the output picture coming back from the graphics card.
     fn collect_program(&self, m: &mut Mixer, c: &Ctx) {
-        if let Some(out) = m.collect_program(c) {
-            self.publish_program(m, out);
+        if let Some((out, nv)) = m.collect_program(c) {
+            self.publish_program(m, out, nv);
         }
     }
 
-    fn publish_program(&self, m: &mut Mixer, out: Frame) {
-        let old = std::mem::replace(&mut *self.program.lock().unwrap(), Arc::new(out));
+    /// Whether a recording or stream takes the program as NV12.
+    fn nv12_wanted(&self) -> bool {
+        self.recorders
+            .lock()
+            .unwrap()
+            .iter()
+            .chain(self.streamers.lock().unwrap().iter())
+            .any(Encoder::takes_nv12)
+    }
+
+    fn publish_program(&self, m: &mut Mixer, out: Frame, nv: Option<Nv12>) {
+        let out = Arc::new(out);
+        if let Some(nv) = nv {
+            m.keep_nv12(out.clone(), Arc::new(nv));
+        }
+        let old = std::mem::replace(&mut *self.program.lock().unwrap(), out);
         m.pool.push(old);
         self.program_seq.fetch_add(1, Ordering::Release);
     }
@@ -1061,12 +1137,13 @@ impl Engine {
     /// place the picture by it, and replays find pictures by it.
     fn feed_outputs(&self, m: &mut Mixer, c: &Ctx, at: u64) {
         let out = self.program.lock().unwrap().clone();
-        for enc in self.recorders.lock().unwrap().iter() {
-            enc.push_video(out.clone(), at);
-        }
-        for enc in self.streamers.lock().unwrap().iter() {
-            enc.push_video(out.clone(), at);
-        }
+        let nv = if self.nv12_wanted() { m.program_nv12(&out) } else { None };
+        let push = |enc: &Encoder| match &nv {
+            Some(n) if enc.takes_nv12() => enc.push_nv12(n.clone(), at),
+            _ => enc.push_video(out.clone(), at),
+        };
+        self.recorders.lock().unwrap().iter().for_each(push);
+        self.streamers.lock().unwrap().iter().for_each(push);
         for net in self.net.lock().unwrap().iter() {
             net.push_video(out.clone());
         }
@@ -1097,7 +1174,10 @@ impl Engine {
             inputs.into_iter().filter_map(|id| m.picture(id, c, 0).map(|f| (id, f))).collect();
         for e in self.ending.lock().unwrap().list.iter() {
             let picture = match e.input {
-                None => Some(&out),
+                None => {
+                    push(&e.encoder);
+                    continue;
+                }
                 Some(id) => pictures.iter().find(|(i, _)| *i == id).map(|(_, f)| f),
             };
             if let Some(f) = picture {
