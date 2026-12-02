@@ -241,6 +241,10 @@ pub fn blames_destination(line: &str) -> bool {
         "write header",
         "i/o error",
         "invalid argument",
+        // A packet the muxer could not write went nowhere: the encoder had
+        // made it. A receiver that goes away says only this, with a socket
+        // error number such as -10054 (connection reset) on Windows.
+        "submitting a packet to the muxer",
     ]
     .iter()
     .any(|w| l.contains(w))
@@ -414,6 +418,10 @@ mod tests {
         }
         assert!(blames_destination("rtmp://live.example/app: Connection refused"));
         assert!(!blames_destination("[h264_nvenc @ 0] No capable devices found"));
+        // A stream whose receiver went away, as ffmpeg 8 says it on Windows.
+        assert!(blames_destination(
+            "[vost#0:0/h264_nvenc @ 0000] Error submitting a packet to the muxer: Error number -10054 occurred"
+        ));
     }
 
     #[test]
