@@ -221,7 +221,8 @@ fn add_quality(cmd: &mut Command, s: &Spec, low_latency: bool) {
     }
     let kbps = s.kbps.max(100);
     let keyframes = (s.fps * 2).to_string();
-    cmd.args(["-c:v", &s.codec, "-pix_fmt", "yuv420p", "-g", &keyframes]);
+    // Delivery pictures are HD: converted and tagged as BT.709, as editing ones are.
+    cmd.args(["-c:v", &s.codec, "-pix_fmt", "yuv420p"]).args(BT709).args(["-g", &keyframes]);
     match s.codec.as_str() {
         "libx264" | "libx265" => {
             cmd.args(["-preset", "veryfast"]);
@@ -773,6 +774,25 @@ mod tests {
             let a = arguments(codec, path, 0);
             assert!(!a.iter().any(|x| x == "-bf"), "{codec} {path}: {a:?}");
         }
+    }
+
+    #[test]
+    fn delivery_codecs_convert_and_tag_as_bt709() {
+        for codec in ["libx264", "h264_nvenc", "libx265", "libsvtav1"] {
+            let a = arguments(codec, "out.mp4", 0);
+            assert!(has(&a, ["-pix_fmt", "yuv420p"]), "{codec}: {a:?}");
+            assert!(has(&a, [BT709[0], BT709[1]]), "{codec}: {a:?}");
+            for pair in [["-colorspace", "bt709"], ["-color_primaries", "bt709"], ["-color_trc", "bt709"]] {
+                assert!(has(&a, pair), "{codec}: {pair:?} in {a:?}");
+            }
+            assert_eq!(a.iter().filter(|x| *x == "-vf").count(), 1, "one filter chain: {a:?}");
+        }
+    }
+
+    #[test]
+    fn magicyuv_stays_untagged_rgb() {
+        let a = arguments("magicyuv", "out.avi", 0);
+        assert!(!a.iter().any(|x| x == "-vf" || x == "-colorspace"), "{a:?}");
     }
 
     #[test]
