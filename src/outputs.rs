@@ -720,7 +720,9 @@ mod tests {
     fn probe(path: &str) -> (usize, usize, String, u64) {
         let out = Command::new(crate::ffmpeg::program("ffprobe"))
             .args(["-v", "error", "-select_streams", "v:0", "-count_packets"])
-            .args(["-show_entries", "stream=width,height,avg_frame_rate,nb_read_packets", "-of", "csv=p=0"])
+            // The rate the stream is made at: the average also counts a
+            // first picture held a little longer to start with its sound.
+            .args(["-show_entries", "stream=width,height,r_frame_rate,nb_read_packets", "-of", "csv=p=0"])
             .arg(path)
             .output()
             .expect("ffprobe");
