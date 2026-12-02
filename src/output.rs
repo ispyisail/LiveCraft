@@ -126,12 +126,17 @@ pub struct Encoder {
     began_at: Instant,
     /// The file it writes, and the minutes it is split at, for a recording.
     file: Option<(String, u32)>,
+    /// When it was first seen to have failed, for `last_words_in`.
+    failed_seen: Mutex<Option<Instant>>,
 }
 
 /// How soon after starting an output its hardware encoder may still be found
 /// at fault: a later end is the destination's, or a driver that went away
 /// with the file half written, which starting over would overwrite.
 const FALLBACK_WINDOW: Duration = Duration::from_secs(20);
+
+/// How long an output that failed is left for ffmpeg to finish saying why.
+const LAST_WORDS_WAIT: Duration = Duration::from_secs(5);
 
 /// Pictures and sound frames added at the end of a file, and where its
 /// picture and sound ended before, in seconds. A stopped file is fed both up
@@ -705,6 +710,7 @@ impl Encoder {
             log_done,
             began_at: Instant::now(),
             file,
+            failed_seen: Mutex::new(None),
         })
     }
 
@@ -836,6 +842,19 @@ impl Encoder {
     pub fn failure(&self) -> Option<String> {
         let exited = self.child.lock().unwrap().as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
         (exited || self.failed.load(Ordering::Relaxed)).then(|| self.log.lock().unwrap().clone())
+    }
+
+    /// Whether ffmpeg's last words have all been read, or long enough has
+    /// passed since it failed to stop waiting for them. Its input pipe can
+    /// break while it is still saying why (a stream whose receiver went away
+    /// takes a moment over its connection), and what is shown, and whether
+    /// the card is blamed, both come from those words.
+    pub fn last_words_in(&self) -> bool {
+        if self.log_done.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut seen = self.failed_seen.lock().unwrap();
+        seen.get_or_insert_with(Instant::now).elapsed() >= LAST_WORDS_WAIT
     }
 
     /// What to start in place of this output, which has ended, if its hardware
@@ -1453,6 +1472,7 @@ mod tests {
             log_done: Arc::default(),
             began_at: Instant::now(),
             file: None,
+            failed_seen: Mutex::new(None),
         }
     }
 
