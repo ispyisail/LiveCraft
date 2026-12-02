@@ -104,6 +104,7 @@ inputs.empty_hint = Aucune entrée : utilisez « Ajouter une entrée » en bas �
 inputs.input_named = Entrée {name}
 inputs.strip_tip = Clic : aperçu · Clic droit : déplier
 inputs.card_tip = Clic : aperçu · Double-clic : réglages · Clic droit sur le titre : replier
+inputs.no_signal = Aucun signal {secs} s
 inputs.close_named = Fermer {name}
 inputs.close_tip = Fermer l'entrée
 inputs.locked_close = Verrouillé : ouvrez le cadenas pour fermer une entrée

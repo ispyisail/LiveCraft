@@ -211,6 +211,20 @@ impl App {
             let at = pic.left_bottom() + vec2(4.0, -8.0);
             p.text(at, left, shown, egui::FontId::proportional(10.0), ORANGE);
         }
+        if let Some(secs) = rt.as_ref().and_then(|r| r.no_signal_secs()) {
+            // The last picture stays: the operator decides, now knowing.
+            p.rect_stroke(rect.shrink(1.0), 1.0, Stroke::new(2.5, NO_SIGNAL), egui::StrokeKind::Inside);
+            let text = t!("inputs.no_signal", secs = secs);
+            let font = egui::FontId::proportional(11.0);
+            let at = pic.center_top() + vec2(0.0, 12.0);
+            let galley = p.layout_no_wrap(text, font, Color32::WHITE);
+            p.rect_filled(
+                egui::Align2::CENTER_CENTER.anchor_size(at, galley.size()).expand(3.0),
+                2.0,
+                NO_SIGNAL,
+            );
+            p.galley(at - galley.size() / 2.0, galley, Color32::WHITE);
+        }
         if let (true, Some(rt)) = (input.kind.has_audio(), &rt) {
             let meter =
                 Rect::from_min_max(pic.right_top() + vec2(-6.0, 2.0), pic.right_bottom() - vec2(1.0, 2.0));

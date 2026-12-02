@@ -285,14 +285,20 @@ impl Engine {
             let looped = matches!(i.kind, Kind::Video { looped: true, .. });
             let title = esc(&i.name);
             let cap = |b: bool| if b { "True" } else { "False" };
+            // Seconds without a new picture on an input that should be
+            // moving; the last picture stays on screen meanwhile.
+            let stalled = rt.as_ref().and_then(|r| r.no_signal_secs());
             x.push_str(&format!(
                 "<input key=\"{}\" number=\"{}\" type=\"{}\" title=\"{title}\" state=\"{state}\" \
-                 position=\"{pos}\" duration=\"{dur}\" muted=\"{}\" loop=\"{}\" selectedIndex=\"{index}\">{title}",
+                 position=\"{pos}\" duration=\"{dur}\" muted=\"{}\" loop=\"{}\" selectedIndex=\"{index}\" \
+                 signal=\"{}\" stalled=\"{}\">{title}",
                 i.key_id(),
                 n + 1,
                 i.kind.api_type(),
                 cap(i.audio.muted),
                 cap(looped),
+                cap(stalled.is_none()),
+                stalled.unwrap_or(0),
             ));
             if let Kind::Title { text, sub, .. } = &i.kind {
                 x.push_str(&format!("<text index=\"0\" name=\"Headline\">{}</text>", esc(text)));
@@ -787,6 +793,8 @@ a('TelestratorStroke',[s.value,c.value.slice(1),z.value,l.map(x=>x[0].toFixed(4)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::Frame;
+    use std::time::{Duration, Instant};
 
     /// The counters show in the answer to `/api`, read-only: late ticks for
     /// the program, and pictures refused per output.
@@ -889,6 +897,54 @@ mod tests {
         let exchange = Exchange { request: std::io::Cursor::new(request.as_bytes()), reply: &mut reply };
         engine.answer(BufReader::new(exchange), false, tls, &cfg, |_| {});
         String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    /// The `<input>` start tag of input number `n` (from 1) in the state.
+    fn input_tag(engine: &Engine, n: usize) -> String {
+        let x = engine.xml_state();
+        let tags: Vec<&str> = x.split("<input ").skip(1).collect();
+        tags[n - 1].split('>').next().unwrap().to_string()
+    }
+
+    /// A network input that goes quiet says so in the state, and says so no
+    /// more at its next picture. A still image, a paused clip and a title
+    /// never do, however long they sit.
+    #[test]
+    fn the_state_says_when_a_live_input_sends_no_pictures() {
+        let mut p = Project::blank();
+        p.inputs.push(Input::new(
+            1,
+            "Réseau",
+            Kind::Network { url: "udp://127.0.0.1:9".into(), buffer_ms: 0 },
+        ));
+        p.inputs.push(Input::new(2, "Image", Kind::Image { path: "absent.png".into() }));
+        let clip =
+            Kind::Video { path: "absent.mp4".into(), looped: false, mark_in: 0, mark_out: 0, rate: 1.0 };
+        p.inputs.push(Input::new(3, "Clip", clip));
+        p.inputs.push(Input::new(4, "Titre", Kind::Bars));
+        let engine = Engine::start(p);
+        let net = engine.rt(1).unwrap();
+        // The mixer judges it first; only then does a quiet spell count.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !net.signal_is_watched() {
+            assert!(Instant::now() < deadline, "the mixer never watched the network input");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(input_tag(&engine, 1).contains("signal=\"True\" stalled=\"0\""), "{}", input_tag(&engine, 1));
+        net.age_picture(12_000);
+        assert!(
+            input_tag(&engine, 1).contains("signal=\"False\" stalled=\"12\""),
+            "{}",
+            input_tag(&engine, 1)
+        );
+        for other in 2..=4 {
+            engine.rt(other as u64).unwrap().age_picture(600_000);
+            let tag = input_tag(&engine, other);
+            assert!(tag.contains("signal=\"True\" stalled=\"0\""), "input {other}: {tag}");
+        }
+        net.publish(Frame::solid(2, 2, [5, 5, 5]));
+        assert!(input_tag(&engine, 1).contains("signal=\"True\" stalled=\"0\""), "{}", input_tag(&engine, 1));
+        engine.shutdown();
     }
 
     fn desk_with_calls(calls: &[(&str, &str)]) -> Arc<Engine> {

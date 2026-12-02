@@ -319,6 +319,23 @@ impl Kind {
         !matches!(self, Kind::Microphone { .. } | Kind::SystemAudio | Kind::Tone | Kind::AudioFile { .. })
     }
 
+    /// Whether pictures should keep arriving while the input is running: a
+    /// feed from a camera, the network or the screen. A video file counts
+    /// only while it plays (see `Kind::is_file_video`); stills, titles and
+    /// the rest are meant to hold one picture.
+    pub fn is_live_feed(&self) -> bool {
+        matches!(
+            self,
+            Kind::Camera { .. } | Kind::Network { .. } | Kind::Ndi { .. } | Kind::Omt { .. } | Kind::Screen
+        )
+    }
+
+    /// A video file, which sends pictures while it plays and none once
+    /// paused, stopped or at its end.
+    pub fn is_file_video(&self) -> bool {
+        matches!(self, Kind::Video { .. })
+    }
+
     /// Has a timeline: position, restart, play and pause apply.
     pub fn has_timeline(&self) -> bool {
         matches!(

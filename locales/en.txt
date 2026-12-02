@@ -104,6 +104,7 @@ inputs.empty_hint = No inputs: use “Add input” at the bottom left, or drop f
 inputs.input_named = Input {name}
 inputs.strip_tip = Click: preview · Right-click: unfold
 inputs.card_tip = Click: preview · Double-click: settings · Right-click title: fold
+inputs.no_signal = No signal {secs} s
 inputs.close_named = Close {name}
 inputs.close_tip = Close input
 inputs.locked_close = Locked: open the padlock to close an input

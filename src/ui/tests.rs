@@ -1641,3 +1641,32 @@ fn a_plugin_added_in_the_audio_settings_treats_the_sound() {
     settle(&mut h, "the plug-in is let go", |h| view(h).is_none());
     end(h);
 }
+
+/// A network input that stops sending pictures gets a red frame and a
+/// counter on its card; a still image beside it stays as it was.
+#[test]
+fn a_card_shows_when_a_live_input_sends_no_pictures() {
+    let mut p = small_project();
+    p.inputs.clear();
+    p.inputs.push(Input::new(1, "Réseau", Kind::Network { url: "udp://127.0.0.1:9".into(), buffer_ms: 0 }));
+    p.inputs.push(Input::new(2, "Fixe", Kind::Bars));
+    (p.program, p.preview) = (Some(2), Some(2));
+    let mut h = desk(p);
+    let net = h.state().engine.rt(1).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !net.signal_is_watched() {
+        assert!(Instant::now() < deadline, "le mélangeur n'a pas surveillé l'entrée réseau");
+        wait(&mut h, 20);
+    }
+    assert_eq!(net.no_signal_secs(), None, "nothing to say yet");
+    net.age_picture(12_000);
+    wait(&mut h, 50);
+    assert_eq!(net.no_signal_secs(), Some(12));
+    assert_eq!(h.state().engine.rt(2).unwrap().no_signal_secs(), None);
+    // The card draws the frame and the counter, in the language of the desk.
+    assert_eq!(t!("inputs.no_signal", secs = 12), "Aucun signal 12 s");
+    net.publish(crate::frame::Frame::solid(2, 2, [5, 5, 5]));
+    wait(&mut h, 50);
+    assert_eq!(net.no_signal_secs(), None);
+    end(h);
+}
