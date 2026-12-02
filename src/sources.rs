@@ -328,6 +328,16 @@ pub fn ffmpeg() -> Command {
     c
 }
 
+/// How long ffmpeg may analyse a live network stream before it gives it.
+/// Left to its 5 s, it held back the first picture that long and then gave
+/// all the sound it had read at once. The stream's own description still
+/// has to be read, so the probe is shortened, not skipped: with too few
+/// bytes ffmpeg does not find the sound's rate at all. A stream that has
+/// sent no key picture yet is still waited for.
+fn live_probe() -> [&'static str; 2] {
+    ["-analyzeduration", "500000"]
+}
+
 pub(crate) fn fit_filter(w: usize, h: usize, fps: u32) -> String {
     format!("fps={fps},{}", fit_scale(w, h))
 }
@@ -447,6 +457,7 @@ fn run(rt: Arc<InputRt>, kind: Kind, w: usize, h: usize, fps: u32, hardware: boo
             if buffer_ms == 0 {
                 args.extend(["-fflags".into(), "nobuffer".into(), "-flags".into(), "low_delay".into()]);
             }
+            args.extend(live_probe().map(String::from));
             args.extend(["-i".into(), url]);
             run_capture(&rt, args, w, h, fps, card);
         }

@@ -166,6 +166,22 @@ fn udp_sender(port: u16) -> Result<Child, String> {
         .map_err(|e| e.to_string())
 }
 
+/// A live SRT stream waiting for a caller on `port`, as a network camera or
+/// an encoder in listener mode offers one.
+fn srt_sender(port: u16) -> Result<Child, String> {
+    ffmpeg()
+        .args(["-re", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30"])
+        .args(["-re", "-f", "lavfi", "-i", "sine=frequency=440"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "15"])
+        .args(["-c:a", "aac", "-f", "mpegts"])
+        .arg(format!("srt://127.0.0.1:{port}?mode=listener"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())
+}
+
 fn free_udp_port() -> Result<u16, String> {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     Ok(socket.local_addr().map_err(|e| e.to_string())?.port())
@@ -904,6 +920,70 @@ fn even_start(dir: &str) -> Result<String, String> {
     Ok(format!("début image et son ensemble ({})", said.join(", ")))
 }
 
+/// What a network input does as it starts: how long until its first
+/// picture, and the most sound it had waiting at once while it was pulled
+/// in real time, as the sound loop pulls it, both in milliseconds.
+fn network_start_ms(buffer_ms: u32) -> Result<(u64, u64), String> {
+    let port = free_udp_port()?;
+    let sender = srt_sender(port)?;
+    // A live stream is already running when an input is pointed at it.
+    sleep(Duration::from_secs(1));
+    let url = format!("srt://127.0.0.1:{port}");
+    let input = Input::new(1, "Réseau", Kind::Network { url, buffer_ms });
+    let begin = Instant::now();
+    let rt = sources::start(&input, 320, 180, 25, false);
+    let ring = rt.audio.clone().ok_or("entrée réseau sans son")?;
+    let (mut picture, mut heard, mut most) = (None, None::<Instant>, 0usize);
+    let mut pulled = 0usize;
+    let mut out = vec![0f32; 2 * 4800];
+    while begin.elapsed() < Duration::from_secs(15) {
+        let now = Instant::now();
+        if picture.is_none() && rt.seq() > 0 {
+            picture = Some(now - begin);
+        }
+        if heard.is_none() && ring.queued() > 0 {
+            heard = Some(now);
+        }
+        if let Some(from) = heard {
+            most = most.max(ring.queued());
+            let due = (from.elapsed().as_secs_f64() * 48_000.0) as usize;
+            let n = (due - pulled).min(out.len() / 2);
+            ring.pull(&mut out[..2 * n]);
+            pulled += n;
+            // Three seconds of sound show any burst after the start.
+            if from.elapsed() > Duration::from_secs(3) && picture.is_some() {
+                break;
+            }
+        }
+        sleep(Duration::from_millis(5));
+    }
+    rt.shutdown();
+    stop(sender);
+    let picture = picture.ok_or("entrée réseau : aucune image en 15 s")?;
+    heard.ok_or("entrée réseau : aucun son en 15 s")?;
+    Ok((picture.as_millis() as u64, most as u64 * 1000 / 48_000))
+}
+
+/// A network input shows its stream at once, and its sound comes as it is
+/// sent. Left to analyse a live stream, ffmpeg read 5 s of it before giving
+/// anything, then gave all that sound at once.
+fn network_start() -> Result<String, String> {
+    let (mut said, mut slow) = (Vec::new(), false);
+    // With no buffer ffmpeg drops what it read while analysing; with one it
+    // keeps it and gives it all at once. A 5 s analysis filled the input's
+    // 1 s of sound and lost the rest; some is always early, as a sender
+    // interleaves its sound ahead of its pictures.
+    for buffer_ms in [0, 1000] {
+        let (picture, sound) = network_start_ms(buffer_ms)?;
+        slow |= picture > 2500 || sound >= 990;
+        said.push(format!("tampon {buffer_ms} ms : image après {picture} ms, {sound} ms de son d'un coup"));
+    }
+    if slow {
+        return Err(format!("entrée réseau lente à démarrer ({})", said.join(", ")));
+    }
+    Ok(format!("entrée réseau ({})", said.join(", ")))
+}
+
 pub fn check(dir: &str) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let long = clip(dir, "long", 4)?;
@@ -940,7 +1020,7 @@ pub fn check(dir: &str) -> Result<String, String> {
         desk.virtual_set(dir)?;
         desk.web_pages()?;
         replay_marks(dir)?;
-        let start = format!("{}, {}", prompt_start(dir)?, even_start(dir)?);
+        let start = format!("{}, {}, {}", prompt_start(dir)?, even_start(dir)?, network_start()?);
         Ok((dvd, start, stopped_recording(dir)?))
     })();
     desk.engine.shutdown();
@@ -980,6 +1060,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let said = super::even_start(&dir.to_string_lossy());
         let _ = std::fs::remove_dir_all(&dir);
+        println!("{said:?}");
+        said.unwrap();
+    }
+
+    /// `cargo test network_start -- --ignored --nocapture`: the start of a
+    /// network input, without the rest of `--selftest`.
+    #[test]
+    #[ignore = "measure: needs FFmpeg"]
+    fn network_start() {
+        let said = super::network_start();
         println!("{said:?}");
         said.unwrap();
     }
