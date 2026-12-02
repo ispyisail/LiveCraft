@@ -7,6 +7,7 @@ use crate::delay;
 use crate::dsp::Chain;
 use crate::engine::{Engine, delays_to_run};
 use crate::model::{AudioCfg, AudioPick, Kind, ReturnSound};
+use crate::playout::{self, Playout};
 use crate::plugins::{Owner, Rack};
 use crate::sources::{AUDIO_RATE, Ring};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -295,15 +296,18 @@ impl Engine {
                         .live
                         .then(|| drifts.entry((strip.id, strip.beside)).or_insert_with(fresh))
                     {
-                        Some(drift) => {
-                            if skipped > 0 {
-                                drift.resync();
+                        Some(drift) => match &rt.playout {
+                            Some(po) => timed_take(po, ring, drift),
+                            None => {
+                                if skipped > 0 {
+                                    drift.resync();
+                                }
+                                if hurried {
+                                    drift.hurry();
+                                }
+                                drift.take(ring.queued(), FRAMES, held(ring, strip.may_wait))
                             }
-                            if hurried {
-                                drift.hurry();
-                            }
-                            drift.take(ring.queued(), FRAMES, held(ring, strip.may_wait))
-                        }
+                        },
                         None => {
                             ring.discard(skipped as usize * FRAMES);
                             Take { discard: 0, frames: FRAMES, silence: 0 }
@@ -569,7 +573,7 @@ fn beside_pictures(kind: &Kind) -> bool {
 /// is: SRT, UDP, RTMP, RTSP, and over HTTP an MPEG-TS feed, a radio or a
 /// camera. Watching the ring cannot tell them apart: a live stream backed up
 /// behind a full ring waits for room just as a playlist does.
-fn may_run_ahead(url: &str) -> bool {
+pub(crate) fn may_run_ahead(url: &str) -> bool {
     let (scheme, rest) = url.split_once("://").unwrap_or(("file", url));
     let name = rest.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("");
     let kind = name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
@@ -598,9 +602,16 @@ fn balance(b: f32) -> (f32, f32) {
     ((1.0 - b).min(1.0), (1.0 + b).min(1.0))
 }
 
+/// What to take from a network input's ring for the next block: the sound at
+/// the position its pictures are shown at (`playout`).
+pub(crate) fn timed_take(po: &Mutex<Playout>, ring: &Ring, drift: &mut Drift) -> Take {
+    let behind = po.lock().unwrap().behind(playout::clock(), ring.left());
+    drift.take_timed(behind, FRAMES)
+}
+
 /// Makes one block of an input's sound in `out` as `take` says: old sound
 /// thrown away, silence first if any, then the frames taken spread over the rest.
-fn fill(ring: &Ring, take: &Take, raw: &mut [f32], out: &mut [f32]) {
+pub(crate) fn fill(ring: &Ring, take: &Take, raw: &mut [f32], out: &mut [f32]) {
     ring.discard(take.discard);
     let (quiet, rest) = out.split_at_mut(take.silence * 2);
     quiet.fill(0.0);
