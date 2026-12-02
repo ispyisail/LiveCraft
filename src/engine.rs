@@ -111,6 +111,9 @@ pub struct Engine {
     pub replay: Mutex<ReplayState>,
     /// Failure message from an output that stopped by itself.
     pub output_error: Mutex<Option<String>>,
+    /// The same failure, kept until recording or streaming starts again, so
+    /// that it can still be read after the message has gone from the screen.
+    pub output_failure: Mutex<Option<String>>,
     pub record_started: Mutex<Option<Instant>>,
     pub stream_started: Mutex<Option<Instant>>,
     pub(crate) repaint: Mutex<Option<eframe::egui::Context>>,
@@ -154,6 +157,7 @@ impl Engine {
             net: Mutex::new(Vec::new()),
             replay: Mutex::new(ReplayState::default()),
             output_error: Mutex::new(None),
+            output_failure: Mutex::new(None),
             record_started: Mutex::new(None),
             stream_started: Mutex::new(None),
             repaint: Mutex::new(None),

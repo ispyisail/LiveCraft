@@ -379,11 +379,19 @@ impl App {
                 ui.add_space(16.0);
                 ui.label(RichText::new(t!("bars.stream_reconnecting", n = n)).size(11.0).color(ORANGE));
             }
-            if let Some((msg, at)) = &self.message
-                && at.elapsed() < Duration::from_secs(12)
-            {
+            let showing = self.message.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(12));
+            if let Some((msg, _)) = self.message.as_ref().filter(|_| showing) {
                 ui.add_space(16.0);
                 ui.label(RichText::new(msg).size(11.0).color(ORANGE));
+            } else if let Some(failure) = self.engine.output_failure.lock().unwrap().clone() {
+                // An output that stopped by itself stays said until it starts
+                // again: a message gone after 12 s is easy to miss mid-show.
+                let keys: Vec<String> =
+                    self.with(|s| s.project.streams.iter().map(|d| d.key.trim().to_string()).collect());
+                let shown = keys.iter().filter(|k| !k.is_empty()).fold(failure, |e, k| e.replace(k, "••••"));
+                ui.add_space(16.0);
+                ui.label(RichText::new(shown).size(11.0).color(RED))
+                    .on_hover_text(t!("bars.output_failed_tip"));
             }
             self.update_notice(ui);
         });

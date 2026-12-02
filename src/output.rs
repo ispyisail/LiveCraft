@@ -124,6 +124,8 @@ pub struct Encoder {
     /// ffmpeg's messages are all read: its last words are in `log`.
     log_done: Arc<AtomicBool>,
     began_at: Instant,
+    /// The file it writes, and the minutes it is split at, for a recording.
+    file: Option<(String, u32)>,
 }
 
 /// How soon after starting an output its hardware encoder may still be found
@@ -350,6 +352,15 @@ pub fn audio_maps(tracks: usize) -> Vec<String> {
 ///
 /// Every picture of an editing profile is a keyframe, so fragments there are
 /// cut every second, not at every keyframe.
+/// The file a recording writes first: its path, or the first part of a split one.
+fn file_names(path: &str, split_minutes: u32) -> Vec<String> {
+    if split_minutes == 0 {
+        return vec![path.to_string()];
+    }
+    let (stem, ext) = path.rsplit_once('.').unwrap_or((path, "mp4"));
+    vec![format!("{stem}-000.{ext}")]
+}
+
 fn add_file_target(cmd: &mut Command, path: &str, split_minutes: u32, editing: bool) {
     let (stem, ext) = path.rsplit_once('.').unwrap_or((path, "mp4"));
     let fragmented = matches!(ext, "mp4" | "mov");
@@ -403,6 +414,18 @@ fn is_cause(line: &str) -> bool {
         .iter()
         .any(|w| l.contains(w))
         && !l.contains("conversion failed")
+}
+
+/// ffmpeg's "Error while opening encoder" only guesses at a cause; the
+/// encoder says the real one on the line before, which may have none of the
+/// words `is_cause` looks for, as with "Driver does not support the required
+/// nvenc API version".
+fn cause_of(line: &str, previous: &str) -> String {
+    if line.to_lowercase().contains("error while opening encoder") && !previous.trim().is_empty() {
+        previous.to_string()
+    } else {
+        line.to_string()
+    }
 }
 
 impl Encoder {
@@ -468,6 +491,10 @@ impl Encoder {
                 cmd.args(["-flush_packets", "1", "-f", "mpegts"]).arg(path);
             }
         }
+        let file = match &s.target {
+            Target::File { path, split_minutes } => Some((path.clone(), *split_minutes)),
+            _ => None,
+        };
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -486,6 +513,7 @@ impl Encoder {
             let hardware = retry.is_some();
             thread::spawn(move || {
                 let mut found_cause = false;
+                let mut previous = String::new();
                 for line in BufReader::new(err).lines().map_while(Result::ok) {
                     // The first line that names the fault is the one to show.
                     if hardware && hwenc::is_encoder_fault(&line) && !fault.swap(true, Ordering::Relaxed) {
@@ -498,10 +526,11 @@ impl Encoder {
                     }
                     if is_cause(&line) && !found_cause {
                         found_cause = true;
-                        *sink.lock().unwrap() = line;
+                        *sink.lock().unwrap() = cause_of(&line, &previous);
                     } else if !found_cause {
-                        *sink.lock().unwrap() = line;
+                        *sink.lock().unwrap() = line.clone();
                     }
+                    previous = line;
                 }
                 done.store(true, Ordering::Release);
             });
@@ -675,7 +704,28 @@ impl Encoder {
             hardware_fault,
             log_done,
             began_at: Instant::now(),
+            file,
         })
+    }
+
+    /// Removes the file of a recording that ended without writing anything:
+    /// ffmpeg makes the file before it opens the encoder, so a codec that
+    /// will not start leaves an empty one behind. Only an empty file is
+    /// removed, and only once ffmpeg has exited. Returns the paths removed.
+    /// Another encoder now writes this one's file (a hardware encoder that
+    /// would not start, replaced by libx264): finishing must leave it alone.
+    pub(crate) fn hand_over_file(&mut self) {
+        self.file = None;
+    }
+
+    fn remove_empty_file(&self) -> Vec<String> {
+        let exited = self.child.lock().unwrap().as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_))));
+        let Some((path, split)) = self.file.as_ref().filter(|_| exited) else { return Vec::new() };
+        file_names(path, *split)
+            .into_iter()
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == 0))
+            .filter(|p| std::fs::remove_file(p).is_ok())
+            .collect()
     }
 
     /// When each picture in the file was taken, which places a moment of the
@@ -823,6 +873,13 @@ impl Encoder {
     /// Closes the pipes so ffmpeg finishes the file. Returns once it has, or
     /// after `patience`, in which case it is stopped.
     pub fn finish(mut self, patience: Duration) -> bool {
+        let finished = self.finish_process(patience);
+        // ffmpeg has exited by now, so the file is no longer being made.
+        self.remove_empty_file();
+        finished
+    }
+
+    fn finish_process(&mut self, patience: Duration) -> bool {
         self.video = None;
         self.audio = None;
         let Some(mut child) = self.child.lock().unwrap().take() else { return false };
@@ -885,6 +942,23 @@ pub(crate) fn never_ending() -> Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_encoder_that_will_not_open_is_explained_by_the_line_before() {
+        let generic = "[vost#0:0/h264_nvenc @ 0x1] [enc:h264_nvenc @ 0x2] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.";
+        let real = "[h264_nvenc @ 0x2] Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0";
+        assert_eq!(cause_of(generic, real), real);
+        assert_eq!(cause_of(generic, ""), generic, "nothing better to show");
+        let plain = "[out#0/mp4 @ 0x3] Error opening output C:/rec/x.mp4: Permission denied";
+        assert_eq!(cause_of(plain, "anything"), plain);
+    }
+
+    #[test]
+    fn the_first_file_of_a_split_recording_is_its_first_part() {
+        assert_eq!(file_names("C:/rec/show.mp4", 0), ["C:/rec/show.mp4"]);
+        assert_eq!(file_names("C:/rec/show.mp4", 30), ["C:/rec/show-000.mp4"]);
+        assert_eq!(file_names("C:/rec/show.v2.mkv", 30), ["C:/rec/show.v2-000.mkv"]);
+    }
 
     fn arguments(codec: &str, path: &str, split: u32) -> Vec<String> {
         let spec = Spec {
@@ -1378,6 +1452,7 @@ mod tests {
             hardware_fault: Arc::default(),
             log_done: Arc::default(),
             began_at: Instant::now(),
+            file: None,
         }
     }
 
@@ -1460,6 +1535,8 @@ mod tests {
         let (w, h, fps) = (160, 90, 30u32);
         let target = Target::File { path: path.into(), split_minutes: 0 };
         let spec = Spec {
+            quality: None,
+            every: 1,
             label: "test".into(),
             target,
             codec: "libx264".into(),

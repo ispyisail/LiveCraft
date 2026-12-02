@@ -304,6 +304,7 @@ impl Engine {
         if self.is_recording() {
             return Ok(String::new());
         }
+        *self.output_failure.lock().unwrap() = None;
         let cfgs = self.state.lock().unwrap().project.records.clone();
         let stamp = stamp();
         // Before anything starts, so that no recorder leaves a file behind for
@@ -452,6 +453,7 @@ impl Engine {
         if self.is_streaming() {
             return Ok(0);
         }
+        *self.output_failure.lock().unwrap() = None;
         let (groups, count) = self.stream_plan()?;
         let mut started: Vec<Encoder> = Vec::new();
         for g in &groups {
@@ -774,10 +776,11 @@ impl Engine {
                 }
             }
             if let Some(i) = list.iter().position(|e| e.failure().is_some()) {
-                let enc = list.remove(i);
+                let mut enc = list.remove(i);
                 match try_software(&enc, true) {
                     Some((mut replacement, said)) => {
                         replacement.slot = enc.slot;
+                        enc.hand_over_file();
                         // In the place of the one that ended: fed from the next picture on.
                         list.insert(i, replacement);
                         problem = Some(said);
@@ -803,9 +806,10 @@ impl Engine {
         }
         let mut multi = self.multi.lock().unwrap();
         if let Some(i) = multi.iter().position(|(_, e)| e.failure().is_some()) {
-            let (id, enc) = multi.remove(i);
+            let (id, mut enc) = multi.remove(i);
             match try_software(&enc, false) {
                 Some((replacement, said)) => {
+                    enc.hand_over_file();
                     multi.insert(i, (id, replacement));
                     problem = Some(said);
                 }
@@ -824,6 +828,7 @@ impl Engine {
         }
         drop(srt);
         if problem.is_some() {
+            *self.output_failure.lock().unwrap() = problem.clone();
             *self.output_error.lock().unwrap() = problem;
         }
     }
@@ -894,6 +899,65 @@ fn try_software(ended: &Encoder, program: bool) -> Option<(Encoder, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A recording whose encoder will not open, as h264_nvenc on a driver
+    /// too old for the FFmpeg build, leaves no empty file, and its reason stays
+    /// readable in the API until recording starts again.
+    #[test]
+    fn a_recording_whose_encoder_will_not_open_leaves_no_empty_file_and_says_why() {
+        use crate::output::{Encoder, Spec, Target};
+        let dir = std::env::temp_dir().join(format!("livecraft-failed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("failed.mp4");
+        // libx264 refuses an odd size when it opens, after ffmpeg has made the
+        // file: the same order as an NVENC driver that is too old.
+        let (w, h) = (161, 91);
+        let spec = Spec {
+            quality: None,
+            every: 1,
+            label: "test".into(),
+            target: Target::File { path: path.to_string_lossy().into(), split_minutes: 0 },
+            codec: "libx264".into(),
+            w,
+            h,
+            fps: 25,
+            kbps: 1000,
+            audio_kbps: 64,
+            audio: crate::model::AudioPick::MASTER,
+        };
+        let engine = Engine::start(Project::blank());
+        let encoder = Encoder::start(spec).unwrap();
+        let picture = std::sync::Arc::new(crate::frame::Frame::new(w, h));
+        let gave_up = Instant::now() + Duration::from_secs(15);
+        while encoder.failure().is_none() {
+            assert!(Instant::now() < gave_up, "the encoder never failed");
+            let now = crate::clock::now();
+            encoder.push_video(picture.clone(), now);
+            encoder.push_audio(vec![0i16; 2 * 960], now);
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(path.exists(), "ffmpeg made the file before failing, as reported");
+        engine.recorders.lock().unwrap().push(encoder);
+        engine.check_outputs();
+        // It is finished on its own thread, once ffmpeg has exited.
+        let removed_by = Instant::now() + Duration::from_secs(10);
+        while path.exists() {
+            assert!(Instant::now() < removed_by, "the empty file is still there");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let said = engine.output_failure.lock().unwrap().clone().unwrap_or_default();
+        assert!(said.contains("divisible by 2"), "ffmpeg's reason is kept: {said}");
+        assert!(engine.output_error.lock().unwrap().is_some(), "the window is told");
+        let xml = engine.xml_state();
+        assert!(xml.contains("<outputError>") && xml.contains("divisible by 2"), "{xml}");
+        // Starting again clears it, whatever then happens.
+        let _ = engine.start_recording(&dir.to_string_lossy());
+        engine.stop_recording();
+        assert!(engine.output_failure.lock().unwrap().is_none());
+        assert!(engine.xml_state().contains("<outputError></outputError>"));
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A stopped recording whose picture or sound never comes, as when a loop
     /// is stuck, is left to reach its end for a second, then finished padded
