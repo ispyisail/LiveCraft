@@ -17,6 +17,21 @@ fn finish_all(list: Vec<Encoder>, patience: Duration) -> Vec<thread::JoinHandle<
     list.into_iter().map(|e| thread::spawn(move || e.finish(patience))).collect()
 }
 
+/// The network outputs a function's value names: empty for none, `None` for
+/// one it does not know.
+fn parse_net_outputs(value: &str) -> Option<Vec<Net>> {
+    value
+        .split([',', ' ', '+'])
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(|w| match w.to_ascii_uppercase().as_str() {
+            "NDI" => Some(Net::Ndi),
+            "OMT" => Some(Net::Omt),
+            _ => None,
+        })
+        .collect()
+}
+
 fn finish_later(list: Vec<Encoder>, patience: Duration) {
     drop(finish_all(list, patience));
 }
@@ -655,6 +670,28 @@ impl Engine {
         !self.net.lock().unwrap().is_empty()
     }
 
+    /// Ticks the NDI and OMT outputs named in `value` ("NDI", "OMT" or
+    /// "NDI,OMT", any case), leaving the others as they are. Nothing named
+    /// changes nothing; a name that is neither is refused before anything is
+    /// ticked.
+    pub(crate) fn tick_net_outputs(&self, value: Option<&str>) -> Result<(), String> {
+        let named = parse_net_outputs(value.unwrap_or_default())
+            .ok_or_else(|| t!("functions.unreadable_value", value = value.unwrap_or_default()).to_string())?;
+        let mut s = self.state.lock().unwrap();
+        for net in named {
+            match net {
+                Net::Ndi => s.project.ndi_out.enabled = true,
+                Net::Omt => s.project.omt_out.enabled = true,
+            }
+        }
+        Ok(())
+    }
+
+    /// Which network outputs are sending now.
+    pub fn net_running(&self) -> Vec<Net> {
+        self.net.lock().unwrap().iter().map(|o| o.net).collect()
+    }
+
     /// Offers the program on the network as each enabled NDI or OMT source.
     pub fn start_net(&self) -> Result<usize, String> {
         if self.is_net() {
@@ -899,6 +936,52 @@ fn try_software(ended: &Encoder, program: bool) -> Option<(Encoder, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::functions::Args;
+
+    #[test]
+    fn a_function_value_names_the_network_outputs() {
+        assert_eq!(parse_net_outputs("NDI"), Some(vec![Net::Ndi]));
+        assert_eq!(parse_net_outputs("omt"), Some(vec![Net::Omt]));
+        assert_eq!(parse_net_outputs("NDI,OMT"), Some(vec![Net::Ndi, Net::Omt]));
+        assert_eq!(parse_net_outputs(" ndi + omt "), Some(vec![Net::Ndi, Net::Omt]));
+        assert_eq!(parse_net_outputs(""), Some(vec![]), "nothing named, nothing ticked");
+        assert_eq!(parse_net_outputs("NDI,SRT"), None);
+        assert_eq!(parse_net_outputs("1"), None);
+    }
+
+    /// The network output starts and stops through the API, ticked by the
+    /// function itself, and the XML says what is sending.
+    #[test]
+    fn the_network_output_starts_and_stops_through_the_api() {
+        let mut project = Project::blank();
+        project.ndi_out.name = format!("LiveCraft api test {}", std::process::id());
+        let engine = Engine::start(project);
+        // Nothing ticked and nothing named: it says what to do.
+        assert!(engine.call("StartNetOutput", &Args::new()).is_err());
+        // A name it does not know is refused, and ticks nothing.
+        assert!(engine.call("StartNetOutput", &Args::new().value("NDI,FOO")).is_err());
+        assert!(!engine.state.lock().unwrap().project.ndi_out.enabled);
+        assert!(engine.xml_state().contains(r#"<netOutput ndi="False" omt="False">False</netOutput>"#));
+        if crate::netvideo::Net::Ndi.available().is_err() {
+            eprintln!("skipped the start: no NDI runtime on this computer");
+            engine.shutdown();
+            return;
+        }
+        engine.call("StartNetOutput", &Args::new().value("NDI")).unwrap();
+        assert!(engine.state.lock().unwrap().project.ndi_out.enabled, "ticked by the function");
+        assert!(!engine.state.lock().unwrap().project.omt_out.enabled, "OMT left as it was");
+        assert!(engine.is_net());
+        assert!(engine.xml_state().contains(r#"<netOutput ndi="True" omt="False">True</netOutput>"#));
+        engine.call("StopNetOutput", &Args::new()).unwrap();
+        assert!(!engine.is_net());
+        assert!(engine.xml_state().contains(r#"<netOutput ndi="False" omt="False">False</netOutput>"#));
+        // The toggle starts what is now ticked, then stops it.
+        engine.call("StartStopNetOutput", &Args::new()).unwrap();
+        assert!(engine.is_net());
+        engine.call("StartStopNetOutput", &Args::new()).unwrap();
+        assert!(!engine.is_net());
+        engine.shutdown();
+    }
 
     /// A recording whose encoder will not open, as h264_nvenc on a driver
     /// too old for the FFmpeg build, leaves no empty file, and its reason stays

@@ -137,6 +137,8 @@ pub const NAMES: &[&str] = &[
     "StartPlayList",
     "StartRecording",
     "StartSRTOutput",
+    "StartNetOutput",
+    "StartStopNetOutput",
     "StartStopMultiCorder",
     "StartStopRecording",
     "StartStopStreaming",
@@ -146,6 +148,7 @@ pub const NAMES: &[&str] = &[
     "StopPlayList",
     "StopRecording",
     "StopSRTOutput",
+    "StopNetOutput",
     "StopStreaming",
     "Undo",
     "VirtualSet",
@@ -393,6 +396,22 @@ impl Engine {
                 self.start_srt()?;
             }
             "StopSRTOutput" => self.stop_srt(),
+            // Value: NDI, OMT or both ("NDI,OMT") to tick before starting, so
+            // a show can be put on the network without the settings. Without
+            // one, what is ticked in the project starts.
+            "StartNetOutput" => {
+                self.tick_net_outputs(a.value.as_deref())?;
+                self.start_net()?;
+            }
+            "StopNetOutput" => self.stop_net(),
+            "StartStopNetOutput" => {
+                if self.is_net() {
+                    self.stop_net();
+                } else {
+                    self.tick_net_outputs(a.value.as_deref())?;
+                    self.start_net()?;
+                }
+            }
             "StartShowClock" => self.state.lock().unwrap().clock.start(Instant::now()),
             "PauseShowClock" => self.state.lock().unwrap().clock.pause(Instant::now()),
             "StartPauseShowClock" => self.state.lock().unwrap().clock.toggle(Instant::now()),

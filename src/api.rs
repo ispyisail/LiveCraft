@@ -347,6 +347,13 @@ impl Engine {
         let keys: Vec<String> = s.project.streams.iter().map(|d| d.key.trim().to_string()).collect();
         let failure = keys.iter().filter(|k| !k.is_empty()).fold(failure, |e, k| e.replace(k, "••••"));
         x.push_str(&format!("<outputError>{}</outputError>", esc(&failure)));
+        let net = self.net_running();
+        x.push_str(&format!(
+            "<netOutput ndi=\"{}\" omt=\"{}\">{}</netOutput>",
+            flag(net.contains(&crate::netvideo::Net::Ndi)),
+            flag(net.contains(&crate::netvideo::Net::Omt)),
+            flag(!net.is_empty()),
+        ));
         x.push_str("</vmix>");
         x
     }
