@@ -305,7 +305,9 @@ pub fn is_encoder_fault(line: &str) -> bool {
     let hardware = ["nvenc", "amf", "qsv", "mfx", "cuda", "capable device", "openencodesession"]
         .iter()
         .any(|w| l.contains(w));
-    failed && hardware
+    // ffmpeg names the encoder on a muxer's error too ("[vost#0:0/h264_nvenc
+    // @ ...] Error submitting a packet to the muxer"): the encoder ran.
+    failed && hardware && !blames_destination(line)
 }
 
 /// Whether the line blames the destination (a server, a folder) rather than
@@ -496,6 +498,7 @@ mod tests {
             "Stream #0:0 -> #0:0 (rawvideo (native) -> h264 (h264_nvenc))",
             "[h264_nvenc @ 0000] Loaded Nvenc version 13.0",
             "rtmp://live.example/app: Connection refused",
+            "[vost#0:0/h264_nvenc @ 0000] Error submitting a packet to the muxer: Error number -10054 occurred",
         ] {
             assert!(!is_encoder_fault(line), "{line}");
         }
