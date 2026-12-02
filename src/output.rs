@@ -319,6 +319,11 @@ pub fn tee_list(urls: &[String]) -> String {
 /// The line worth showing: ffmpeg ends a failure with a generic one, so the
 /// first line naming the problem beats the last.
 fn is_cause(line: &str) -> bool {
+    // ffmpeg's description of a stream is never the problem, though an NV12
+    // pipe's says "nv12(tv, bt709/unknown/unknown)".
+    if line.trim_start().starts_with("Stream #") {
+        return false;
+    }
     let l = line.to_lowercase();
     ["error", "invalid", "unknown", "failed", "refused", "not found", "denied", "unable"]
         .iter()
@@ -735,6 +740,18 @@ pub(crate) fn never_ending() -> Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_streams_description_is_never_the_cause_shown() {
+        let nv12 =
+            "  Stream #1:0: Video: rawvideo (NV12 / 0x3231564E), nv12(tv, bt709/unknown/unknown), 1920x1080";
+        assert!(!is_cause(nv12));
+        assert!(is_cause(
+            "[aost#0:1/aac @ 0] Error submitting a packet to the muxer: Error number -10054 occurred"
+        ));
+        assert!(is_cause("[vost#0:0 @ 0] Unknown encoder 'nothing_nvenc'"));
+        assert!(!is_cause("Conversion failed!"));
+    }
 
     fn arguments(codec: &str, path: &str, split: u32) -> Vec<String> {
         let spec = Spec {
