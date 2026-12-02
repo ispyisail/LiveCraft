@@ -780,13 +780,20 @@ impl Encoder {
         (exited || self.failed.load(Ordering::Relaxed)).then(|| self.log.lock().unwrap().clone())
     }
 
-    /// Whether ffmpeg's last words have all been read, or long enough has
-    /// passed since it failed to stop waiting for them. Its input pipe can
-    /// break while it is still saying why (a stream whose receiver went away
-    /// takes a moment over its connection), and what is shown, and whether
-    /// the card is blamed, both come from those words.
+    /// Whether ffmpeg's last words have all been read, already say whose
+    /// fault the end is, or long enough has passed since it failed to stop
+    /// waiting for them. Its input pipe can break while it is still saying
+    /// why (a stream whose receiver went away takes a moment over its
+    /// connection), and what is shown, and whether the card is blamed, both
+    /// come from those words.
     pub fn last_words_in(&self) -> bool {
         if self.log_done.load(Ordering::Acquire) {
+            return true;
+        }
+        // Already clear either way: nothing later would change the verdict,
+        // and a stream waiting on it would reconnect that much later.
+        let said = self.hardware_fault.load(Ordering::Relaxed);
+        if said || hwenc::blames_destination(&self.log.lock().unwrap()) {
             return true;
         }
         let mut seen = self.failed_seen.lock().unwrap();
