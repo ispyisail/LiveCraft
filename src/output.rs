@@ -9,11 +9,12 @@ use crate::model::AudioPick;
 use crate::platform::end_process_tree;
 use crate::replay::FrameLog;
 use crate::sources::{AUDIO_RATE, ffmpeg};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, TryRecvError, TrySendError, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -69,7 +70,9 @@ pub struct Encoder {
     warning: Arc<Mutex<Option<String>>>,
     child: Arc<Mutex<Option<Child>>>,
     pictures: Arc<Mutex<FrameLog>>,
-    /// Where the file starts on the shared clock, `NOT_YET` until ffmpeg is ready.
+    /// Where the file starts on the shared clock, `NOT_YET` until its first
+    /// picture: the file's first picture and first sound frame are both that
+    /// moment.
     began: Arc<AtomicU64>,
     end: Arc<End>,
     /// Where the latest sound sent ends on the clock. Sending holds it, so
@@ -378,6 +381,9 @@ impl Encoder {
         // as they come, a picture lost to a full queue would move every later
         // one a frame earlier than its sound.
         let began = Arc::new(AtomicU64::new(NOT_YET));
+        // When ffmpeg took the sound connection, `NOT_YET` before: nothing
+        // made earlier can be in the file.
+        let connected = Arc::new(AtomicU64::new(NOT_YET));
         let repeated = Arc::new(AtomicU64::new(0));
         let cut = Arc::new(AtomicU64::new(0));
         // Time cut from a stream's pictures, which its sound loses as well.
@@ -394,6 +400,7 @@ impl Encoder {
         let mut pipe = child.stdin.take().unwrap();
         let (vtx, vrx) = sync_channel::<(u64, Arc<Frame>)>(6);
         let (fail, start, again, fps) = (failed.clone(), began.clone(), repeated.clone(), s.fps);
+        let ready = connected.clone();
         let (taken, dropped_time, cut_count) = (pictures.clone(), cut_ns.clone(), cut.clone());
         let end = Arc::new(End::new());
         let ending = end.clone();
@@ -401,9 +408,19 @@ impl Encoder {
             let mut line: Option<FrameLine> = None;
             let mut last: Option<(u64, Arc<Frame>)> = None;
             while let Ok((at, f)) = vrx.recv() {
-                let origin = start.load(Ordering::Acquire);
-                if origin == NOT_YET || ending.pictures.load(Ordering::Relaxed) {
+                let ready_at = ready.load(Ordering::Acquire);
+                if ready_at == NOT_YET || at < ready_at || ending.pictures.load(Ordering::Relaxed) {
                     continue;
+                }
+                // The file starts on its first picture, as the picture ticks
+                // stand on the clock: counted from any other moment, a
+                // picture would sit up to half a period from its time, a
+                // different amount at every start, while sound is placed to
+                // the sample.
+                let mut origin = start.load(Ordering::Acquire);
+                if origin == NOT_YET {
+                    origin = at;
+                    start.store(origin, Ordering::Release);
                 }
                 let line = line.get_or_insert_with(|| FrameLine::new(origin, fps));
                 // The first picture past the end closes the line, in place of
@@ -452,6 +469,7 @@ impl Encoder {
         let (atx, arx) = sync_channel::<(u64, Vec<i16>)>(100);
         let (fail, start, dropped_time, ending) =
             (failed.clone(), began.clone(), cut_ns.clone(), end.clone());
+        let ready = connected.clone();
         let sound = thread::spawn(move || {
             let _ = listener.set_nonblocking(true);
             let deadline = Instant::now() + Duration::from_secs(15);
@@ -468,11 +486,25 @@ impl Encoder {
                 }
             };
             let _ = sock.set_nonblocking(false);
-            let origin = clock::now();
-            start.store(origin, Ordering::Release);
+            ready.store(clock::now(), Ordering::Release);
+            // Sound waits for the first picture to say where the file starts,
+            // keeping what comes meanwhile: the sound before that is not
+            // wanted, and is left out by its stamp.
+            let mut waiting = VecDeque::new();
+            let origin = loop {
+                match start.load(Ordering::Acquire) {
+                    NOT_YET => match arx.recv_timeout(Duration::from_millis(2)) {
+                        Ok(block) => waiting.push_back(block),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        // Stopped before a picture came: there is no file to end.
+                        Err(RecvTimeoutError::Disconnected) => return Some(SoundTail { sock, samples: 0 }),
+                    },
+                    origin => break origin,
+                }
+            };
             let mut line = SampleLine::new(origin);
             let mut bytes = Vec::new();
-            while let Ok((at, block)) = arx.recv() {
+            while let Some((at, block)) = waiting.pop_front().or_else(|| arx.recv().ok()) {
                 let cut = dropped_time.load(Ordering::Acquire);
                 let at = at.saturating_sub(cut);
                 // The sound ends on the picture line's last boundary.
@@ -870,5 +902,130 @@ mod tests {
         assert_eq!(finished.recv_timeout(Duration::from_secs(60)), Ok(false));
         let ends = Padding { pictures: 30, samples: 0, picture_end: 9.0, sound_end: 10.0 };
         assert_eq!(*padded.lock().unwrap(), Some(ends));
+    }
+
+    /// Where a lit picture and a loud sound first appear in `path`, in
+    /// seconds from the start of the file: (picture, sound).
+    fn onsets(path: &str, w: usize, h: usize, fps: u32) -> (f64, f64) {
+        let probe = Command::new(crate::ffmpeg::program("ffprobe"))
+            .args(["-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "csv=p=0"])
+            .arg(path)
+            .output()
+            .unwrap();
+        let (mut video_start, mut sound_start) = (0.0, 0.0);
+        for line in String::from_utf8_lossy(&probe.stdout).lines() {
+            let mut parts = line.split(',');
+            let (start, kind) = (parts.next().and_then(|v| v.parse::<f64>().ok()), parts.next());
+            match (start, kind) {
+                (Some(s), Some("video")) => video_start = s,
+                (Some(s), Some("audio")) => sound_start = s,
+                _ => {}
+            }
+        }
+        let decode = |args: &[&str]| {
+            Command::new(crate::ffmpeg::program("ffmpeg"))
+                .args(["-v", "error", "-i", path])
+                .args(args)
+                .output()
+                .unwrap()
+                .stdout
+        };
+        let pictures =
+            decode(&["-map", "0:v", "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-"]);
+        let lit = pictures
+            .chunks(w * h)
+            .position(|p| p.iter().map(|&v| v as u64).sum::<u64>() / (w * h) as u64 > 128);
+        let sound = decode(&["-map", "0:a", "-ac", "1", "-ar", "48000", "-f", "s16le", "-"]);
+        let loud = sound.chunks(2).position(|s| i16::from_le_bytes([s[0], s[1]]).abs() > 8000);
+        (
+            video_start + lit.expect("no lit picture in the file") as f64 / fps as f64,
+            sound_start + loud.expect("no sound in the file") as f64 / AUDIO_RATE as f64,
+        )
+    }
+
+    /// Records a show whose picture goes from black to white, and its sound
+    /// from silence to a loud tone, at the same moment of the shared clock,
+    /// after waiting `settle` between starting the encoder and the first tick
+    /// (so that each start lands differently against the ticks). Returns what
+    /// the file says: sound minus picture at that moment, in milliseconds.
+    fn lip_sync_of(codec: &str, ext: &str, settle: Duration) -> f64 {
+        let (w, h, fps) = (64, 36, 30u32);
+        let name = format!("livecraft-lipsync-{}-{}.{ext}", std::process::id(), settle.as_micros());
+        let path = std::env::temp_dir().join(name).to_string_lossy().into_owned();
+        let spec = Spec {
+            label: "lipsync".into(),
+            target: Target::File { path: path.clone(), split_minutes: 0 },
+            codec: codec.into(),
+            w,
+            h,
+            fps,
+            kbps: 1000,
+            audio_kbps: 64,
+            audio: AudioPick::MASTER,
+        };
+        let encoder = Encoder::start(spec).unwrap();
+        thread::sleep(settle);
+        let (block_ns, frame_ns) = (clock::NS / 50, clock::NS / fps as u64);
+        let begin = clock::now();
+        // Far enough on for the file to be running whatever the start-up costs.
+        let change = begin + 8 * clock::NS;
+        let finish = change + 2 * clock::NS;
+        let dark = Arc::new(Frame::solid(w, h, [0, 0, 0]));
+        let bright = Arc::new(Frame::solid(w, h, [255, 255, 255]));
+        let (mut sound_at, mut tick) = (begin, 0u64);
+        let mut stopped = false;
+        let gave_up = Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(Instant::now() < gave_up, "the recording never ended");
+            let now = clock::now();
+            if now >= finish && !stopped {
+                encoder.stop();
+                stopped = true;
+            }
+            if stopped && encoder.ended() {
+                break;
+            }
+            // Both loops keep feeding a stopped output until it has ended.
+            while sound_at <= now + block_ns {
+                let block: Vec<i16> = (0..AUDIO_RATE / 50)
+                    .flat_map(|i| {
+                        let t = sound_at + (i as u64 * clock::NS / AUDIO_RATE as u64);
+                        let v = if t < change {
+                            0
+                        } else if i % 2 == 0 {
+                            20000
+                        } else {
+                            -20000
+                        };
+                        [v, v]
+                    })
+                    .collect();
+                encoder.push_audio(block, sound_at);
+                sound_at += block_ns;
+            }
+            let due = begin + tick * frame_ns;
+            if now >= due {
+                encoder.push_video(if due < change { dark.clone() } else { bright.clone() }, due);
+                tick += 1;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(encoder.finish(Duration::from_secs(10)));
+        let (picture, sound) = onsets(&path, w, h, fps);
+        let _ = std::fs::remove_file(&path);
+        (sound - picture) * 1000.0
+    }
+
+    /// Where the file starts against the picture ticks differs at every
+    /// start. The offset between sound and picture must not follow it.
+    #[test]
+    fn lip_sync_does_not_depend_on_when_the_output_starts() {
+        let settles = [0u64, 7, 13, 22];
+        let mut offsets: Vec<f64> =
+            settles.iter().map(|n| lip_sync_of("magicyuv", "avi", Duration::from_millis(*n))).collect();
+        offsets.extend(settles.iter().map(|n| lip_sync_of("magicyuv", "mkv", Duration::from_millis(*n))));
+        eprintln!("sound minus picture per start (ms): {offsets:.1?}");
+        let (low, high) = offsets.iter().fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+        assert!(high - low <= 10.0, "offset varies from {low:.1} to {high:.1} ms: {offsets:.1?}");
     }
 }
