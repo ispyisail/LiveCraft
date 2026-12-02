@@ -638,6 +638,7 @@ fn replay_marks(dir: &str) -> Result<(), String> {
         w,
         h,
         fps,
+        every: 1,
         kbps: 4000,
         quality: None,
         audio_kbps: 128,
@@ -723,8 +724,19 @@ fn prompt_start(dir: &str) -> Result<String, String> {
     let (w, h, fps) = (320, 180, 25);
     let target = Target::File { path: format!("{dir}/depart.mkv"), split_minutes: 0 };
     let (label, codec, audio) = ("Départ".to_string(), "libx264".to_string(), AudioPick::MASTER);
-    let encoder =
-        Encoder::start(Spec { label, target, codec, w, h, fps, kbps: 2000, audio_kbps: 128, audio })?;
+    let encoder = Encoder::start(Spec {
+        label,
+        target,
+        codec,
+        w,
+        h,
+        fps,
+        kbps: 2000,
+        audio_kbps: 128,
+        audio,
+        every: 1,
+        quality: None,
+    })?;
     let block = vec![0i16; 2 * 48_000 / fps as usize];
     let frame_ns = clock::NS / fps as u64;
     // Long enough for ffmpeg to start and the old stall to end well inside it.
@@ -778,6 +790,7 @@ fn stopped_recording(dir: &str) -> Result<String, String> {
         w,
         h,
         fps,
+        every: 1,
         kbps: 2000,
         quality: None,
         audio_kbps: 128,
@@ -866,6 +879,8 @@ fn start_gap(path: &str, codec: &str) -> Result<Option<f64>, String> {
     let (w, h, fps) = (320, 180, 25);
     let target = Target::File { path: path.into(), split_minutes: 0 };
     let spec = Spec {
+        quality: None,
+        every: 1,
         label: "Début".into(),
         target,
         codec: codec.into(),

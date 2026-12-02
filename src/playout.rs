@@ -8,8 +8,8 @@
 //! sound it plays at `P` through `Drift`.
 
 use crate::frame::Frame;
-use crate::sources::InputPicture;
 use crate::sources::AUDIO_RATE;
+use crate::sources::InputPicture;
 use std::collections::VecDeque;
 use std::sync::Arc;
 

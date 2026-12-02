@@ -777,16 +777,19 @@ impl Work {
         self.start_readbacks(&[tex]).remove(0)
     }
 
-    /// The program as NV12 planes on the card, to be read back with it: a
-    /// target a quarter as wide holds each row of luma, and each row of
-    /// chroma, which is half as many.
-    fn nv12_planes(&self, src: &Tex) -> [Rc<Tex>; 2] {
-        let (w, h) = (src.w / 4, src.h);
+    /// The program as NV12 planes of `size` on the card, to be read back with
+    /// it: a target a quarter as wide holds each row of luma, and each row of
+    /// chroma, which is half as many. A size below the program's is made by
+    /// the mean of the area each pixel covers, in the same pass.
+    fn nv12_planes(&self, src: &Tex, size: (usize, usize)) -> [Rc<Tex>; 2] {
+        let (w, h) = (size.0 / 4, size.1);
         let luma = self.texture(w, h, FORMAT);
         let chroma = self.texture(w, h / 2, FORMAT);
-        let none = Params::default();
-        self.draw(&luma, Pass::Luma, [0, 0, w, h], &none, [Some(src), None, None], None);
-        self.draw(&chroma, Pass::Chroma, [0, 0, w, h / 2], &none, [Some(src), None, None], None);
+        // Source pixels for each pixel made, across and down.
+        let (rx, ry) = (src.w as f32 / size.0 as f32, src.h as f32 / size.1 as f32);
+        let ratio = Params { map: [0.0, 0.0, rx, ry], ..Params::default() };
+        self.draw(&luma, Pass::Luma, [0, 0, w, h], &ratio, [Some(src), None, None], None);
+        self.draw(&chroma, Pass::Chroma, [0, 0, w, h / 2], &ratio, [Some(src), None, None], None);
         [luma, chroma]
     }
 
@@ -864,22 +867,25 @@ impl Work {
         }
     }
 
-    /// `finish_readback` for a picture sent with its NV12 planes, which fill
-    /// `nv`. Either missing is the card lost.
-    fn finish_readback_nv12(&self, mut back: Readback, out: &mut Frame, nv: &mut Nv12) {
+    /// `finish_readback` for a picture sent with NV12 planes, which fill `nv`,
+    /// one picture for each size asked, in the order asked. Any missing is
+    /// the card lost.
+    fn finish_readback_nv12(&self, mut back: Readback, out: &mut Frame, nv: &mut [Nv12]) {
         let planes = std::mem::take(&mut back.planes);
-        if (nv.w, nv.h) != (back.w, back.h) {
-            *nv = Nv12::new(back.w, back.h);
+        let mut copied = self.dev.failure().is_none() && planes.len() == nv.len() * 2;
+        if copied {
+            for (n, pair) in nv.iter_mut().zip(planes.chunks(2)) {
+                let (luma, chroma) = n.data.split_at_mut(n.w * n.h);
+                copied = copied
+                    && pair[0].w * 4 == n.w
+                    && self.copy_rows(&pair[0], n.w, luma)
+                    && self.copy_rows(&pair[1], n.w, chroma);
+            }
         }
-        let (luma, chroma) = nv.data.split_at_mut(back.w * back.h);
-        let copied = self.dev.failure().is_none()
-            && planes.len() == 2
-            && self.copy_rows(&planes[0], back.w, luma)
-            && self.copy_rows(&planes[1], back.w, chroma);
         self.finish_readback(back, out);
         if !copied {
             self.dev.give_up(|| t!("gpu.picture_lost").into());
-            nv.data.fill(0);
+            nv.iter_mut().for_each(|n| n.data.fill(0));
         }
     }
 
@@ -1213,17 +1219,22 @@ impl Painter {
         self.work.start_readback(&c.tex)
     }
 
-    /// As `start_readback`, and the picture converted to NV12 on the card,
-    /// coming back in the same batch. For a size `nv12::fits`.
-    pub fn start_readback_nv12(&mut self, c: Canvas) -> Readback {
-        let [luma, chroma] = self.work.nv12_planes(&c.tex);
-        let mut all = self.work.start_readbacks(&[&c.tex, &luma, &chroma]);
+    /// As `start_readback`, and the picture converted to NV12 on the card at
+    /// each of `sizes`, scaled in the same pass, all coming back in the same
+    /// batch. Each size is one `nv12::fits`.
+    pub fn start_readback_nv12(&mut self, c: Canvas, sizes: &[(usize, usize)]) -> Readback {
+        let planes: Vec<[Rc<Tex>; 2]> = sizes.iter().map(|s| self.work.nv12_planes(&c.tex, *s)).collect();
+        let mut texes: Vec<&Tex> = vec![&c.tex];
+        texes.extend(planes.iter().flatten().map(|t| t.as_ref()));
+        let mut all = self.work.start_readbacks(&texes);
         let mut first = all.remove(0);
         first.planes = all;
         first
     }
 
-    pub fn finish_readback_nv12(&mut self, back: Readback, out: &mut Frame, nv: &mut Nv12) {
+    /// The pictures of `start_readback_nv12` fill `nv`, one for each size
+    /// asked, each already of its size.
+    pub fn finish_readback_nv12(&mut self, back: Readback, out: &mut Frame, nv: &mut [Nv12]) {
         self.work.finish_readback_nv12(back, out, nv);
     }
 

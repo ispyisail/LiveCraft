@@ -18,7 +18,12 @@ fn card() -> Option<gpu::Painter> {
 
 fn on_card(painter: gpu::Painter) -> Mixer {
     Mixer {
-        gpu: Some(Box::new(OnGpu { painter, pics: Pictures::default(), program: None, program_nv12: false })),
+        gpu: Some(Box::new(OnGpu {
+            painter,
+            pics: Pictures::default(),
+            program: None,
+            program_sizes: Vec::new(),
+        })),
         ..Mixer::default()
     }
 }
@@ -223,7 +228,7 @@ fn assert_close(what: &str, cpu: &Frame, gpu: &Frame) {
 }
 
 fn program(m: &mut Mixer, c: &Ctx) -> Frame {
-    m.compose_program(c, false).or_else(|| m.collect_program(c).map(|(f, _)| f)).unwrap()
+    m.compose_program(c, &[]).or_else(|| m.collect_program(c).map(|(f, _)| f)).unwrap()
 }
 
 #[test]
@@ -326,7 +331,7 @@ fn the_processor_composes_until_the_card_is_open() {
     let mut m = Mixer::default();
     assert_eq!(m.choose_painter(true, || None), Some(Compositor::Starting));
     assert!(m.gpu.is_none() && !m.gpu_refused, "the card is still awaited");
-    let meanwhile = m.compose_program(&c, false).expect("composed at once by the processor");
+    let meanwhile = m.compose_program(&c, &[]).expect("composed at once by the processor");
     let Some(painter) = card() else { return };
     assert!(matches!(m.choose_painter(true, || Some(Ok(painter))), Some(Compositor::Gpu(_))));
     assert!(m.gpu.is_some());
@@ -398,7 +403,7 @@ fn a_card_given_up_leaves_the_rest_of_the_tick_to_the_processor() {
     let mut cpu = Mixer::default();
     let (out, preview) = (program(&mut cpu, &c), cpu.picture(ALL_SETTINGS, &c, 0).unwrap());
     let mut m = on_card(gpu::Painter::open_alone(true).expect("a card of its own"));
-    assert!(m.compose_program(&c, false).is_none(), "on its way back from the card");
+    assert!(m.compose_program(&c, &[]).is_none(), "on its way back from the card");
     m.gpu.as_ref().unwrap().painter.give_up("ne répond plus");
     let back = m.collect_program(&c).unwrap().0;
     assert!(m.gpu.is_none(), "the card is left at once");
@@ -414,7 +419,7 @@ fn a_card_given_up_leaves_the_rest_of_the_tick_to_the_processor() {
     // Found gone by the preview while the output is on its way back: the
     // output still comes, made by the processor.
     let mut m = on_card(gpu::Painter::open_alone(true).expect("a card of its own"));
-    assert!(m.compose_program(&c, false).is_none());
+    assert!(m.compose_program(&c, &[]).is_none());
     m.gpu.as_ref().unwrap().painter.give_up("perdue");
     assert!(m.picture(ALL_SETTINGS, &c, 0).unwrap().data == preview.data);
     assert!(m.collect_program(&c).expect("the output of this tick").0.data == out.data);
@@ -589,7 +594,7 @@ fn mixer_cost() {
                         }
                         let plan = d.state.plan(Instant::now(), Vec::new());
                         let c = Ctx { plan: &plan, rts: &d.rts };
-                        let out = m.compose_program(&c, false);
+                        let out = m.compose_program(&c, &[]);
                         let preview = m.picture(10, &c, 0);
                         let out = out.or_else(|| m.collect_program(&c).map(|(f, _)| f));
                         assert!(out.is_some() && preview.is_some());
@@ -770,9 +775,10 @@ fn the_card_makes_the_same_nv12_as_the_processor() {
     }
     let src = p.source(Arc::new(f));
     let c = p.canvas_from(&src);
-    let back = p.start_readback_nv12(c);
-    let (mut rgba, mut on_card) = (Frame::new(1, 1), Nv12::new(1, 1));
-    p.finish_readback_nv12(back, &mut rgba, &mut on_card);
+    let back = p.start_readback_nv12(c, &[(w, h)]);
+    let (mut rgba, mut cards) = (Frame::new(1, 1), vec![Nv12::new(w, h)]);
+    p.finish_readback_nv12(back, &mut rgba, &mut cards);
+    let on_card = cards.remove(0);
     assert_eq!(p.failed(), None);
     let mut reference = Nv12::new(1, 1);
     Nv12::from_rgba(&rgba, &mut reference);
@@ -879,4 +885,108 @@ fn an_input_piping_nv12_looks_the_same_on_the_card_with_settings() {
     let small = cpu.small_picture(1, &c, 0, (64, 36)).unwrap();
     let from_rgba = d.rts[&1].latest().unwrap().thumbnail(64, 36);
     assert_eq!(small.data, from_rgba.data, "a thumbnail of NV12 is the thumbnail of its RGBA");
+}
+
+/// An output smaller than the project is scaled on the card as it is made NV12,
+/// by the mean of the area each pixel covers. The processor's way is the same
+/// mean (`outsize::scale`) then the same conversion: the two differ only in
+/// how the card and the processor round the sums, a level or two at most.
+/// One pass serves each distinct size from one readback, the project's own
+/// size among them.
+#[test]
+fn the_card_scales_while_making_nv12_as_the_processor_does() {
+    let Some(mut p) = card() else { return };
+    let (w, h) = (192, 108);
+    let src = picture(w, h, 5, false);
+    let sizes = [(96, 54), (128, 72), (w, h), (64, 36), (160, 90)];
+    assert!(sizes.iter().all(|s| nv12::fits(s.0, s.1)));
+    let on_card = p.source(Arc::new(src.clone()));
+    let canvas = p.canvas_from(&on_card);
+    let back = p.start_readback_nv12(canvas, &sizes);
+    let mut cards: Vec<Nv12> = sizes.iter().map(|s| Nv12::new(s.0, s.1)).collect();
+    let mut rgba = Frame::new(1, 1);
+    p.finish_readback_nv12(back, &mut rgba, &mut cards);
+    assert_eq!(p.failed(), None);
+    for (n, size) in sizes.iter().enumerate() {
+        let scaled = crate::outsize::scale(&src, size.0, size.1);
+        let mut reference = Nv12::new(1, 1);
+        Nv12::from_rgba(&scaled, &mut reference);
+        assert_eq!((cards[n].w, cards[n].h), *size);
+        let diffs: Vec<i32> =
+            cards[n].data.iter().zip(&reference.data).map(|(a, b)| (*a as i32 - *b as i32).abs()).collect();
+        let worst = diffs.iter().copied().max().unwrap_or(0);
+        let over_one = diffs.iter().filter(|d| **d > 1).count();
+        eprintln!("{size:?}: largest difference {worst}, {over_one} of {} over 1", diffs.len());
+        // Tolerance: the sums are the same, so only a rounding that falls the
+        // other way on the card shows: 2 levels at most, and over 1 rarely.
+        assert!(worst <= 2, "{size:?}: largest difference {worst}");
+        assert!(
+            over_one * 100 <= diffs.len(),
+            "{size:?}: {over_one} of {} differ by more than 1",
+            diffs.len()
+        );
+    }
+}
+
+/// Outputs of one size are made one picture between them, once for each
+/// program, whether the card or the processor makes it; a new program lets
+/// go of what was made from the old one.
+#[test]
+fn outputs_of_one_size_share_the_picture_made_for_them() {
+    let mut m = Mixer::default();
+    let out = Arc::new(picture(192, 108, 2, false));
+    let (small, same) = ((96, 56), (192, 108));
+    let a = m.nv12_at(&out, small).unwrap();
+    let b = m.nv12_at(&out, small).unwrap();
+    assert!(Arc::ptr_eq(&a, &b), "one picture for two outputs of one size");
+    assert_eq!((a.w, a.h), small);
+    let whole = m.nv12_at(&out, same).unwrap();
+    assert!(!Arc::ptr_eq(&a, &whole) && (whole.w, whole.h) == same);
+    let (f, g) = (m.frame_at(&out, small), m.frame_at(&out, small));
+    assert!(Arc::ptr_eq(&f, &g) && (f.w, f.h) == small);
+    assert!(Arc::ptr_eq(&m.frame_at(&out, same), &out), "the project's own size is not copied");
+    // A size the card cannot pack is left to ffmpeg.
+    assert!(m.nv12_at(&out, (98, 55)).is_none());
+    let next = Arc::new(picture(192, 108, 3, false));
+    m.forget_old_programs(&next);
+    assert!(m.nv12.is_empty() && m.scaled.is_empty());
+    let again = m.nv12_at(&next, small).unwrap();
+    assert!(!Arc::ptr_eq(&a, &again));
+}
+
+/// The card is asked for each size once, however many outputs are of it.
+#[test]
+fn outputs_of_one_size_ask_for_one_readback() {
+    if crate::ffmpeg::located().is_none() {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("livecraft-sizes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let engine = Engine::start(Project::blank());
+    let start = |name: &str, w, h| {
+        let spec = crate::output::Spec {
+            quality: None,
+            label: name.into(),
+            target: crate::output::Target::File {
+                path: dir.join(format!("{name}.mp4")).to_string_lossy().into_owned(),
+                split_minutes: 0,
+            },
+            codec: "libx264".into(),
+            w,
+            h,
+            fps: 25,
+            every: 1,
+            kbps: 500,
+            audio_kbps: 64,
+            audio: AudioPick::MASTER,
+        };
+        Encoder::start_program(spec).unwrap()
+    };
+    let list = vec![start("a", 640, 360), start("b", 640, 360), start("c", 320, 180)];
+    *engine.recorders.lock().unwrap() = list;
+    let sizes = engine.nv12_sizes();
+    assert_eq!(sizes, vec![(640, 360), (320, 180)], "two sizes, three outputs");
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }

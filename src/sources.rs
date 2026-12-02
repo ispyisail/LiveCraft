@@ -7,8 +7,8 @@ use crate::deinterlace::{self, Origin};
 use crate::frame::Frame;
 use crate::model::{Deinterlace, Input, Kind, ListItem, TitleObject, TitleStyle};
 use crate::netvideo::{self, Net};
-use crate::playout::{self, Playout};
 use crate::nv12::{Matrix, Nv12};
+use crate::playout::{self, Playout};
 use crate::titles::{self, Stroke};
 use crate::{playback, text};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -622,7 +622,12 @@ pub(crate) fn input_filter(
 }
 
 /// `fit` with the deinterlacer the setting asks for in front of it.
-pub(crate) fn with_deinterlace(fit: String, fps: u32, setting: Deinterlace, origin: Option<Origin>) -> String {
+pub(crate) fn with_deinterlace(
+    fit: String,
+    fps: u32,
+    setting: Deinterlace,
+    origin: Option<Origin>,
+) -> String {
     match origin.and_then(|o| deinterlace::filter(setting, o, fps)) {
         Some(d) => format!("{d},{fit}"),
         None => fit,

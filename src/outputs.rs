@@ -6,6 +6,7 @@ use crate::engine::Engine;
 use crate::model::*;
 use crate::netvideo::{Net, NetOut};
 use crate::output::{Encoder, Spec, Target};
+use crate::outsize::{self, Format};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -106,6 +107,11 @@ impl Engine {
         (s.project.out_w, s.project.out_h, s.project.fps)
     }
 
+    /// What an output with its own `size` and `rate_div` is made as.
+    fn made_as(&self, size: &str, rate_div: u32) -> Format {
+        Format::of(self.format(), size, rate_div)
+    }
+
     pub fn is_recording(&self) -> bool {
         !self.recorders.lock().unwrap().is_empty()
     }
@@ -131,7 +137,6 @@ impl Engine {
         if self.is_recording() {
             return Ok(String::new());
         }
-        let (w, h, fps) = self.format();
         let cfgs = self.state.lock().unwrap().project.records.clone();
         let stamp = stamp();
         // Before anything starts, so that no recorder leaves a file behind for
@@ -148,6 +153,7 @@ impl Engine {
         let mut first = String::new();
         for (n, cfg) in cfgs.iter().enumerate().filter(|(_, c)| c.enabled) {
             let dir = if cfg.folder.is_empty() { fallback_dir } else { &cfg.folder };
+            let made = self.made_as(&cfg.size, cfg.rate_div);
             let path = std::path::Path::new(dir)
                 .join(format!("{stamp}-{}.{}", n + 1, cfg.extension()))
                 .to_string_lossy()
@@ -157,9 +163,10 @@ impl Engine {
                     label: t!("outputs.recording_n", n = n + 1),
                     target: Target::File { path: path.clone(), split_minutes: cfg.split_minutes },
                     codec: cfg.encoder().to_string(),
-                    w,
-                    h,
-                    fps,
+                    w: made.w,
+                    h: made.h,
+                    fps: made.fps,
+                    every: made.every,
                     kbps: cfg.video_kbps,
                     quality: cfg.quality(),
                     audio_kbps: cfg.audio_kbps,
@@ -218,12 +225,13 @@ impl Engine {
         self.ending.lock().unwrap().list.iter().for_each(|e| visit(&e.encoder));
     }
 
-    /// Destinations sharing destination 1's quality go through one encoder.
+    /// Destinations of the same quality go through one encoder: those marked
+    /// as sharing destination 1's, and any others whose own settings (size,
+    /// rate, encoder, bitrates) come out the same.
     pub fn start_streaming(&self) -> Result<usize, String> {
         if self.is_streaming() {
             return Ok(0);
         }
-        let (w, h, fps) = self.format();
         let cfgs = self.state.lock().unwrap().project.streams.clone();
         let address = |c: &StreamCfg| {
             let base = c.url.trim().trim_end_matches('/');
@@ -232,28 +240,33 @@ impl Engine {
         };
         let ready: Vec<&StreamCfg> =
             cfgs.iter().filter(|c| c.enabled && c.url.trim().len() > "rtmp://".len()).collect();
-        let Some(lead) = ready.first() else {
+        if ready.is_empty() {
             return Err(t!("outputs.no_stream_address").into());
-        };
-        let shared: Vec<String> =
-            ready.iter().enumerate().filter(|(n, c)| *n == 0 || c.shared).map(|(_, c)| address(c)).collect();
+        }
         let count = ready.len();
-        let spec = |label: String, urls: Vec<String>, c: &StreamCfg| Spec {
-            label,
-            target: Target::Rtmp(urls),
-            codec: c.codec.clone(),
-            w,
-            h,
-            fps,
-            kbps: c.kbps,
-            quality: None,
-            audio_kbps: c.audio_kbps,
-            audio: AudioPick::MASTER,
-        };
-        let label = t!("outputs.streaming_shared", count = shared.len());
-        let mut started = vec![Encoder::start_program(spec(label, shared, lead))?];
-        for (n, c) in ready.iter().enumerate().filter(|(n, c)| *n > 0 && !c.shared) {
-            match Encoder::start_program(spec(t!("outputs.streaming_n", n = n + 1), vec![address(c)], c)) {
+        let groups = stream_groups(&ready.iter().map(|c| (*c).clone()).collect::<Vec<_>>(), self.format());
+        let mut started: Vec<Encoder> = Vec::new();
+        for (quality, members) in groups {
+            let urls: Vec<String> = members.iter().map(|n| address(ready[*n])).collect();
+            let label = if members.len() > 1 || members[0] == 0 {
+                t!("outputs.streaming_shared", count = urls.len())
+            } else {
+                t!("outputs.streaming_n", n = members[0] + 1)
+            };
+            let opened = Encoder::start_program(Spec {
+                label,
+                target: Target::Rtmp(urls),
+                codec: quality.codec,
+                w: quality.format.w,
+                h: quality.format.h,
+                fps: quality.format.fps,
+                every: quality.format.every,
+                kbps: quality.kbps,
+                quality: None,
+                audio_kbps: quality.audio_kbps,
+                audio: AudioPick::MASTER,
+            });
+            match opened {
                 Ok(e) => started.push(e),
                 Err(e) => {
                     finish_later(started, Duration::from_secs(3));
@@ -278,7 +291,6 @@ impl Engine {
             return Ok(0);
         }
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let (w, h, fps) = self.format();
         let (inputs, cfg) = {
             let s = self.state.lock().unwrap();
             let p = &s.project;
@@ -291,6 +303,8 @@ impl Engine {
             return Err(t!("outputs.profile_missing", n = 1, encoder = p.encoder));
         }
         let stamp = stamp();
+        // Made as the first recorder is, which these files are set by.
+        let made = self.made_as(&cfg.size, cfg.rate_div);
         let mut started: Vec<(u64, Encoder)> = Vec::new();
         for input in inputs {
             let safe: String =
@@ -304,9 +318,10 @@ impl Engine {
                 label: t!("outputs.multi_label", name = input.name),
                 target: Target::File { path, split_minutes: 0 },
                 codec: cfg.encoder().to_string(),
-                w,
-                h,
-                fps,
+                w: made.w,
+                h: made.h,
+                fps: made.fps,
+                every: made.every,
                 kbps: cfg.video_kbps.min(20000),
                 quality: None,
                 audio_kbps: 160,
@@ -351,17 +366,18 @@ impl Engine {
         if self.is_srt() {
             return Ok(0);
         }
-        let (w, h, fps) = self.format();
         let cfgs = self.state.lock().unwrap().project.srt.clone();
         let mut started: Vec<(Route, Encoder)> = Vec::new();
         for (n, c) in cfgs.iter().enumerate().filter(|(_, c)| c.enabled) {
+            let made = self.made_as(&c.size, c.rate_div);
             let opened = Encoder::start(Spec {
                 label: format!("SRT {}", n + 1),
                 target: Target::Srt(c.url.clone()),
                 codec: "libx264".into(),
-                w,
-                h,
-                fps,
+                w: made.w,
+                h: made.h,
+                fps: made.fps,
+                every: made.every,
                 kbps: c.kbps,
                 quality: None,
                 audio_kbps: 160,
@@ -549,6 +565,47 @@ impl Engine {
     }
 }
 
+/// What one stream encoder is made with: destinations whose settings come out
+/// the same share it.
+#[derive(PartialEq, Eq, Hash, Clone, Debug)]
+pub(crate) struct Quality {
+    pub(crate) format: Format,
+    pub(crate) codec: String,
+    pub(crate) kbps: u32,
+    pub(crate) audio_kbps: u32,
+}
+
+/// The encoders the ready destinations need, each with the positions (in
+/// `ready`) of the destinations it feeds. A destination sharing destination
+/// 1's quality takes its settings, size and rate included; the others their
+/// own. Settings that come out the same share an encoder, in the order the
+/// first of them stands.
+pub(crate) fn stream_groups(ready: &[StreamCfg], project: (usize, usize, u32)) -> Vec<(Quality, Vec<usize>)> {
+    // Only what is already known: "automatic" not yet resolved stays itself,
+    // and is compared as such, rather than waiting for the tries.
+    stream_groups_with(ready, project, crate::hwenc::resolved_if_known_for)
+}
+
+/// `stream_groups`, with `resolve` giving the encoder a setting runs as, so
+/// that "automatic" and the encoder it comes to share an encode.
+pub(crate) fn stream_groups_with(
+    ready: &[StreamCfg],
+    project: (usize, usize, u32),
+    resolve: impl Fn(&str) -> String,
+) -> Vec<(Quality, Vec<usize>)> {
+    let quality = |c: &StreamCfg| Quality {
+        format: Format::of(project, &c.size, c.rate_div),
+        codec: resolve(&c.codec),
+        kbps: c.kbps,
+        audio_kbps: c.audio_kbps,
+    };
+    let lead = ready.first().map(quality);
+    outsize::group(ready.iter().enumerate().map(|(n, c)| {
+        let own = if n == 0 || c.shared { lead.clone().unwrap_or_else(|| quality(c)) } else { quality(c) };
+        (own, n)
+    }))
+}
+
 /// An output whose hardware encoder would not start, started again with
 /// libx264, and what to tell the person. `None` when the end was not the
 /// encoder's, or the new one will not start either: the output then stops, as
@@ -597,5 +654,134 @@ mod tests {
         engine.shutdown();
         let waited = handed.elapsed();
         assert!(waited >= patience - Duration::from_millis(300), "closing waited only {waited:?} for it");
+    }
+
+    use std::process::Command;
+
+    fn destination(size: &str, rate_div: u32, kbps: u32, shared: bool) -> StreamCfg {
+        StreamCfg {
+            enabled: true,
+            url: "rtmp://a/live".into(),
+            shared,
+            kbps,
+            size: size.into(),
+            rate_div,
+            codec: "libx264".into(),
+            ..StreamCfg::default()
+        }
+    }
+
+    /// Destinations whose settings come out the same share one encoder, the
+    /// ones marked as sharing destination 1's included, wherever they stand.
+    #[test]
+    fn stream_destinations_of_the_same_settings_share_one_encoder() {
+        let project = (1920, 1080, 50);
+        let groups = |list: &[StreamCfg]| -> Vec<Vec<usize>> {
+            stream_groups(list, project).into_iter().map(|(_, members)| members).collect()
+        };
+        // Marked as sharing: destination 1's size and rate go with its quality.
+        let marked = [destination("720p", 2, 4000, true), destination("", 1, 9000, true)];
+        assert_eq!(groups(&marked), vec![vec![0, 1]]);
+        // Not marked, but the same size, rate and bitrate: still one encode.
+        let alike = [destination("720p", 2, 4000, true), destination("720p", 2, 4000, false)];
+        assert_eq!(groups(&alike), vec![vec![0, 1]]);
+        // A destination of its own size is its own encode, and a third that
+        // matches it joins it rather than the first.
+        let apart = [
+            destination("", 1, 6000, true),
+            destination("720p", 2, 4000, false),
+            destination("720p", 2, 4000, false),
+            destination("720p", 1, 4000, false),
+        ];
+        assert_eq!(groups(&apart), vec![vec![0], vec![1, 2], vec![3]]);
+        let formats: Vec<Format> =
+            stream_groups(&apart, project).into_iter().map(|(q, _)| q.format).collect();
+        assert_eq!(
+            formats,
+            vec![
+                Format { w: 1920, h: 1080, fps: 50, every: 1 },
+                Format { w: 1280, h: 720, fps: 25, every: 2 },
+                Format { w: 1280, h: 720, fps: 50, every: 1 },
+            ]
+        );
+    }
+
+    /// "Automatic" that comes to libx264 shares with an explicit libx264.
+    #[test]
+    fn automatic_shares_an_encode_with_the_encoder_it_resolves_to() {
+        let project = (1920, 1080, 50);
+        let mut auto = destination("", 1, 6000, false);
+        auto.codec = crate::hwenc::AUTO.into();
+        let list = [destination("", 1, 6000, true), auto, destination("", 1, 6000, false)];
+        let groups = |resolved: &'static str| -> Vec<Vec<usize>> {
+            let said = |c: &str| if c == crate::hwenc::AUTO { resolved.to_string() } else { c.to_string() };
+            stream_groups_with(&list, project, said).into_iter().map(|(_, m)| m).collect()
+        };
+        assert_eq!(groups("libx264"), vec![vec![0, 1, 2]]);
+        assert_eq!(groups("h264_nvenc"), vec![vec![0, 2], vec![1]]);
+    }
+
+    fn probe(path: &str) -> (usize, usize, String, u64) {
+        let out = Command::new(crate::ffmpeg::program("ffprobe"))
+            .args(["-v", "error", "-select_streams", "v:0", "-count_packets"])
+            .args(["-show_entries", "stream=width,height,avg_frame_rate,nb_read_packets", "-of", "csv=p=0"])
+            .arg(path)
+            .output()
+            .expect("ffprobe");
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let f: Vec<&str> = text.split(',').collect();
+        assert_eq!(f.len(), 4, "ffprobe said {text:?}");
+        (f[0].parse().unwrap(), f[1].parse().unwrap(), f[2].to_string(), f[3].parse().unwrap())
+    }
+
+    /// From a 1080p50 project, a recording at the project's size and another
+    /// at 720p and half the rate (what a stream at 720p/25 is made as) are
+    /// fed through the real loops and come out, each at its own size and rate.
+    #[test]
+    fn outputs_come_out_at_their_own_sizes_and_rates() {
+        if crate::ffmpeg::located().is_none() {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("livecraft-own-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut project = Project::blank();
+        (project.out_w, project.out_h, project.fps) = (1920, 1080, 50);
+        for (n, (size, div)) in [("", 1), ("720p", 2)].into_iter().enumerate() {
+            let r = &mut project.records[n];
+            (r.enabled, r.codec, r.video_kbps) = (true, "libx264".into(), 3000);
+            (r.size, r.rate_div, r.folder) = (size.into(), div, dir.to_string_lossy().into_owned());
+        }
+        let engine = Engine::start(project);
+        let first = engine.start_recording(&dir.to_string_lossy()).expect("recording starts");
+        thread::sleep(Duration::from_secs(6));
+        // What LiveCraft handed to each encoder: pushes taken into its queue
+        // and those refused for a full one. Both count the pictures its loop
+        // gave it, whatever the encoder's speed.
+        let handed: Vec<u64> = engine
+            .recorders
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.sent.load(Ordering::Relaxed) + e.dropped.load(Ordering::Relaxed))
+            .collect();
+        engine.shutdown();
+        let second = first.replace("-1.mp4", "-2.mp4");
+        let (full, small) = (probe(&first), probe(&second));
+        assert_eq!((full.0, full.1, full.2.as_str()), (1920, 1080, "50/1"), "{full:?}");
+        assert_eq!((small.0, small.1, small.2.as_str()), (1280, 720, "25/1"), "{small:?}");
+        // Dropping evenly: of the ticks fed, the 25 fps output took every
+        // second one. The two counts are read a moment apart, so a tick or
+        // two may fall between them.
+        assert_eq!(handed.len(), 2);
+        assert!(handed[0] >= 50 * 4, "{} pictures handed in about 6 s at 50", handed[0]);
+        let ratio = handed[0] as f64 / handed[1] as f64;
+        assert!((1.95..2.05).contains(&ratio), "handed {} and {}", handed[0], handed[1]);
+        // Load-proof: both files have pictures, and the 25 fps one is no
+        // longer than what it was handed, give or take the second of repeats
+        // that fills a stall. Not the encoder's speed.
+        assert!(full.3 > 0 && small.3 > 0, "{} and {} pictures in the files", full.3, small.3);
+        assert!(small.3 <= handed[1] + 25, "{} pictures in the file, {} handed", small.3, handed[1]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
