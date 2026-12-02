@@ -217,7 +217,10 @@ impl App {
             draw_meter(ui, meter, rt.peak(), input.audio.muted);
         }
         let resp = named(resp, t!("inputs.input_named", name = input.name));
-        let resp = resp.on_hover_text(t!("inputs.card_tip"));
+        let resp = match rt.as_ref().and_then(|r| r.note()) {
+            Some(note) => resp.on_hover_text(format!("{}\n{note}", t!("inputs.card_tip"))),
+            None => resp.on_hover_text(t!("inputs.card_tip")),
+        };
         // Header's X closes; right-clicking the title folds the card.
         let on_title =
             |r: &egui::Response| r.ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| head.contains(p));
@@ -646,7 +649,10 @@ impl App {
                 }
                 for c in &cams {
                     if ui.button(c).clicked() {
-                        self.add_input(c, Kind::Camera { device: c.clone(), ptz_host: String::new() });
+                        self.add_input(
+                            c,
+                            Kind::Camera { device: c.clone(), ptz_host: String::new(), mode: String::new() },
+                        );
                         ui.close();
                     }
                 }

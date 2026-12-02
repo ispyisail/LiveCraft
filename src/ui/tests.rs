@@ -312,7 +312,7 @@ fn every_tab_of_input_settings_opens_for_every_kind_of_input() {
         Kind::ImageSequence { first: "x0001.png".into(), fps: 30.0, looped: true },
         Kind::Dvd { path: "C:/introuvable/disque.iso".into(), title: 1 },
         Kind::PowerPoint { path: "x.pptx".into() },
-        Kind::Camera { device: "x".into(), ptz_host: String::new() },
+        Kind::Camera { device: "x".into(), ptz_host: String::new(), mode: String::new() },
         Kind::Network { url: "srt://127.0.0.1:1".into(), buffer_ms: 0 },
         Kind::Ndi { source: String::new() },
         Kind::Omt { source: "omt://127.0.0.1:1".into() },

@@ -145,7 +145,7 @@ fn on_air(
     sabotage: Sabotage,
 ) -> Result<Vec<(&'static str, Result<String, String>)>, String> {
     let cam_id = engine.new_id();
-    let kind = Kind::Camera { device: CAM_NAME.into(), ptz_host: String::new() };
+    let kind = Kind::Camera { device: CAM_NAME.into(), ptz_host: String::new(), mode: String::new() };
     engine.add_input(Input::new(cam_id, "Caméra virtuelle", kind));
     let mic_id = engine.new_id();
     let mut input = Input::new(mic_id, "Micro virtuel", Kind::Microphone { device: mic.into() });

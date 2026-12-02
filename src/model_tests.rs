@@ -59,7 +59,7 @@ fn deinterlacing_is_saved_and_only_sources_that_have_it_offer_it() {
     assert_eq!(p.inputs[0].deinterlace, Deinterlace::On);
     let back: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
     assert_eq!(back.inputs[0].deinterlace, Deinterlace::On);
-    let kind = Kind::Camera { device: "x".into(), ptz_host: String::new() };
+    let kind = Kind::Camera { device: "x".into(), ptz_host: String::new(), mode: String::new() };
     let before = Input::new(1, "A", kind);
     assert_eq!(before.deinterlace, Deinterlace::Auto);
     let mut after = before.clone();
@@ -173,4 +173,18 @@ fn a_video_delay_saved_without_its_settings_still_opens() {
     assert!(!b.restarts_source(&a));
     assert!(b.same_source(&a));
     assert!(b.restarts_source(&Kind::Scene));
+}
+
+/// A camera saved before it had a video mode opens in automatic, and a new
+/// pick opens the device again.
+#[test]
+fn a_camera_saved_without_a_mode_opens_in_automatic() {
+    let kind: Kind = serde_json::from_str(r#"{"Camera":{"device":"DeckLink","ptz_host":""}}"#).unwrap();
+    let Kind::Camera { ref device, ref ptz_host, ref mode } = kind else { panic!("not a camera") };
+    assert_eq!((device.as_str(), ptz_host.as_str(), mode.as_str()), ("DeckLink", "", ""));
+    let picked: Kind =
+        serde_json::from_str(r#"{"Camera":{"device":"DeckLink","ptz_host":"","mode":"1920x1080@25"}}"#)
+            .unwrap();
+    assert!(matches!(&picked, Kind::Camera { mode, .. } if mode == "1920x1080@25"));
+    assert!(picked.restarts_source(&kind));
 }
