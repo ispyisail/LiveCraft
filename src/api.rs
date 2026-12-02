@@ -240,6 +240,11 @@ pub fn base64_decode(s: &str) -> Vec<u8> {
 impl Engine {
     /// The whole state as XML, in the published shape.
     pub fn xml_state(&self) -> String {
+        // Read the outputs before taking `state`: the picture loop takes
+        // `streamers` and then `state` when a stream drops (see check_outputs).
+        let recording = self.is_recording();
+        let stream = self.stream_state();
+        let multi = self.is_multi();
         let s = self.state.lock().unwrap();
         let p = &s.project;
         let number =
@@ -300,12 +305,12 @@ impl Engine {
         x.push_str("</transitions>");
         let flag = |b: bool| if b { "True" } else { "False" };
         x.push_str(&format!(
-            "<recording>{}</recording><external>False</external><streaming>{}</streaming>\
+            "<recording>{}</recording><external>False</external>{}\
              <playList>{}</playList><multiCorder>{}</multiCorder>",
-            flag(self.is_recording()),
-            self.stream_state().xml(),
+            flag(recording),
+            stream.xml(),
             flag(s.playlist_on),
-            flag(self.is_multi()),
+            flag(multi),
         ));
         x.push_str("</vmix>");
         x

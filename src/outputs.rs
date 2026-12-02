@@ -741,6 +741,10 @@ impl Engine {
         t!("outputs.stream_reconnecting", reason = reason, secs = wait.as_secs(), n = n)
     }
 
+    /// Lock order: `state` comes before `recorders`, `streamers` and
+    /// `stream_wish`. Code holding `state` may ask for the stream state, so
+    /// `state` is never taken while one of these is held. `streamers` comes
+    /// before `stream_wish`.
     pub(crate) fn check_outputs(&self) {
         let mut problem = None;
         for (slot, recording) in [(&self.recorders, true), (&self.streamers, false)] {
@@ -756,6 +760,8 @@ impl Engine {
             }
             if let Some(i) = list.iter().position(|e| e.failure().is_some()) {
                 let enc = list.remove(i);
+                // stream_lost takes `state` (for the keys) and `stream_wish`.
+                drop(list);
                 let reason = enc.failure().unwrap_or_default();
                 problem = Some(if recording {
                     t!("outputs.recording_stopped", reason = reason)
@@ -940,9 +946,36 @@ mod reconnect_tests {
             "{x}"
         );
         assert!(x.contains("<streamingAttempt>2</streamingAttempt>"));
+        assert_eq!(top_level(&x, "streaming").as_deref(), Some("True"), "{x}");
         engine.stop_streaming();
         assert!(!engine.is_streaming());
+        assert_eq!(top_level(&engine.xml_state(), "streaming").as_deref(), Some("False"));
         engine.shutdown();
+    }
+
+    /// The text of the first element called `name` directly inside the root,
+    /// as a controller reading the API sees it. `None` if it holds elements.
+    fn top_level(xml: &str, name: &str) -> Option<String> {
+        let mut depth = 0usize;
+        let mut rest = xml;
+        while let Some(at) = rest.find('<') {
+            let end = rest[at..].find('>')? + at;
+            let tag = &rest[at + 1..end];
+            let after = &rest[end + 1..];
+            if tag.starts_with('/') {
+                depth -= 1;
+            } else if !tag.ends_with('/') {
+                depth += 1;
+                let tag_name = tag.split_whitespace().next().unwrap_or("");
+                if depth == 2 && tag_name == name {
+                    let text_end = after.find('<')?;
+                    let close = format!("</{name}>");
+                    return after[text_end..].starts_with(&close).then(|| after[..text_end].to_string());
+                }
+            }
+            rest = after;
+        }
+        None
     }
 
     fn free_port() -> u16 {
