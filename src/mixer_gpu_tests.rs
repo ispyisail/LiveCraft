@@ -880,3 +880,76 @@ fn an_input_piping_nv12_looks_the_same_on_the_card_with_settings() {
     let from_rgba = d.rts[&1].latest().unwrap().thumbnail(64, 36);
     assert_eq!(small.data, from_rgba.data, "a thumbnail of NV12 is the thumbnail of its RGBA");
 }
+
+/// Eight looping 1080p25 files, all playing, each cut to in turn: the
+/// picture loop must not be late once they have all been on air.
+/// `cargo test eight_inputs_cut_through -- --ignored --nocapture`, needs FFmpeg.
+#[cfg(windows)]
+#[test]
+#[ignore = "measure: run alone, needs FFmpeg, and a PC with nothing else running"]
+fn eight_inputs_cut_through_keep_the_loop_on_time() {
+    use crate::engine::Engine;
+    use crate::functions::Args;
+    use std::process::Stdio;
+    let dir = std::env::temp_dir().join("livecraft-cut-through");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut p = Project::blank();
+    (p.out_w, p.out_h, p.fps) = (1920, 1080, 25);
+    for n in 1..=8u64 {
+        let path = dir.join(format!("clip{n}.mp4")).to_string_lossy().into_owned();
+        if !std::path::Path::new(&path).exists() {
+            let made = crate::sources::ffmpeg()
+                .args(["-y", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=25:duration=4"])
+                .args(["-vf", &format!("hue=h={}", n * 40)])
+                .args([
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-profile:v",
+                    "high",
+                    "-bf",
+                    "0",
+                    "-g",
+                    "25",
+                ])
+                .args(["-pix_fmt", "yuv420p"])
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(made.success());
+        }
+        let kind = Kind::Video { path, looped: true, mark_in: 0, mark_out: 0, rate: 1.0 };
+        let mut i = Input::new(n, format!("Clip {n}"), kind);
+        i.auto_pause = false;
+        p.inputs.push(i);
+    }
+    p.program = Some(1);
+    p.preview = Some(2);
+    let engine = Engine::start(p);
+    for n in 1..=8u64 {
+        engine.rt(n).unwrap().playing.store(true, Ordering::Relaxed);
+    }
+    let late = || engine.stats.late_ticks.load(Ordering::Relaxed);
+    thread::sleep(Duration::from_secs(5));
+    let before = late();
+    thread::sleep(Duration::from_secs(5));
+    let idle = late() - before;
+    let cut = |n: u64| engine.call("CutDirect", &Args::new().input(&format!("Clip {n}"))).unwrap();
+    for n in 1..=8 {
+        cut(n);
+        thread::sleep(Duration::from_millis(600));
+    }
+    cut(1);
+    thread::sleep(Duration::from_secs(3));
+    let before = late();
+    thread::sleep(Duration::from_secs(8));
+    let after = late() - before;
+    println!("late ticks in 5 s before cutting: {idle}; in 8 s after cutting through all eight: {after}");
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(after <= 2, "{after} late ticks in 8 s with eight playing inputs that have all been on air");
+}
