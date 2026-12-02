@@ -8,6 +8,7 @@
 //! sound it plays at `P` through `Drift`.
 
 use crate::frame::Frame;
+use crate::sources::InputPicture;
 use crate::sources::AUDIO_RATE;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -91,6 +92,15 @@ impl Stream {
     }
 }
 
+/// The same picture, not merely an equal one.
+fn same(a: &InputPicture, b: &InputPicture) -> bool {
+    match (a, b) {
+        (InputPicture::Rgba(a), InputPicture::Rgba(b)) => Arc::ptr_eq(a, b),
+        (InputPicture::Nv12(a), InputPicture::Nv12(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
 pub struct Playout {
     fps: f64,
     /// `L` never goes below this: the input's buffer setting.
@@ -101,9 +111,9 @@ pub struct Playout {
     l: f64,
     p: Option<f64>,
     at: f64,
-    queue: VecDeque<(f64, Arc<Frame>)>,
+    queue: VecDeque<(f64, InputPicture)>,
     /// The picture at `P`, kept through a restart of the decoder.
-    shown: Option<Arc<Frame>>,
+    shown: Option<InputPicture>,
     changes: u64,
     spare: Option<Frame>,
     /// `P` is waiting for a longer latency to come about.
@@ -140,11 +150,11 @@ impl Playout {
     }
 
     /// The next picture arrived at `now` (seconds). Returns a buffer to reuse.
-    pub fn picture(&mut self, now: f64, f: Frame) -> Option<Frame> {
+    pub fn picture(&mut self, now: f64, f: InputPicture) -> Option<Frame> {
         let at = self.pictures as f64 / self.fps;
         self.pictures += 1;
         self.v.note(now, at);
-        self.queue.push_back((at, Arc::new(f)));
+        self.queue.push_back((at, f));
         self.advance(now);
         self.spare.take()
     }
@@ -172,7 +182,7 @@ impl Playout {
         self.changes
     }
 
-    pub fn shown(&mut self, now: f64) -> Option<Arc<Frame>> {
+    pub fn shown(&mut self, now: f64) -> Option<InputPicture> {
         self.advance(now);
         self.shown.clone()
     }
@@ -237,13 +247,17 @@ impl Playout {
             gone.extend(self.queue.pop_front().map(|q| q.1));
         }
         if let Some(front) = self.queue.front().filter(|q| q.0 <= p)
-            && !self.shown.as_ref().is_some_and(|s| Arc::ptr_eq(s, &front.1))
+            && !self.shown.as_ref().is_some_and(|s| same(s, &front.1))
         {
             self.shown = Some(front.1.clone());
             self.changes += 1;
         }
         // Reused only once nothing shows it: the mixer may still hold it.
-        if let Some(f) = gone.into_iter().find_map(|g| Arc::try_unwrap(g).ok()) {
+        let rgba = gone.into_iter().filter_map(|g| match g {
+            InputPicture::Rgba(f) => Some(f),
+            InputPicture::Nv12(_) => None,
+        });
+        if let Some(f) = rgba.into_iter().find_map(|g| Arc::try_unwrap(g).ok()) {
             self.spare = Some(f);
         }
     }

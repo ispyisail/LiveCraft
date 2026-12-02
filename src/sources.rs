@@ -7,6 +7,7 @@ use crate::frame::Frame;
 use crate::model::{Input, Kind, ListItem, TitleObject, TitleStyle};
 use crate::netvideo::{self, Net};
 use crate::playout::{self, Playout};
+use crate::nv12::{Matrix, Nv12};
 use crate::titles::{self, Stroke};
 use crate::{playback, text};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -14,8 +15,8 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -130,9 +131,28 @@ impl ReplayClip {
     }
 }
 
+/// An input's latest picture, as its source made it. A decoder's ffmpeg pipes
+/// NV12 (see `Pipe`), which the mixer turns into RGBA where it is drawn:
+/// on the card, or once per picture on the processor. Everything else is RGBA.
+#[derive(Clone)]
+pub enum InputPicture {
+    Rgba(Arc<Frame>),
+    Nv12(Arc<Nv12>),
+}
+
 /// Running state of one input, shared with the mixer and the UI.
 pub struct InputRt {
-    pub frame: Mutex<Option<Arc<Frame>>>,
+    pub frame: Mutex<Option<InputPicture>>,
+    /// The matrix the decoder's pictures are in, as 0 (not told yet), 1 for
+    /// BT.709 and 2 for BT.601: read from ffmpeg's log as it opens the source.
+    matrix: AtomicU8,
+    /// The source's size as the log gave it, width and height in the two
+    /// halves, 0 until it has.
+    source_size: AtomicU64,
+    /// The mixer composes on the card: what a decoder started now pipes. See `Pipe`.
+    pub(crate) on_card: AtomicBool,
+    /// The RGBA made of the NV12 picture last asked for, for those who need it.
+    converted: Mutex<Option<(Weak<Nv12>, Arc<Frame>)>>,
     pub seq: AtomicU64,
     pub stop: AtomicBool,
     pub status: Mutex<Option<String>>,
@@ -189,6 +209,10 @@ impl InputRt {
     fn build(audio: Option<Ring>, playing: bool, call: Option<Arc<crate::call::CallLink>>) -> Arc<Self> {
         Arc::new(Self {
             frame: Mutex::new(None),
+            matrix: AtomicU8::new(0),
+            source_size: AtomicU64::new(0),
+            on_card: AtomicBool::new(ON_CARD.load(Ordering::Relaxed)),
+            converted: Mutex::new(None),
             seq: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             status: Mutex::new(None),
@@ -225,13 +249,50 @@ impl InputRt {
         rt
     }
 
+    /// The latest picture as RGBA, whatever the source made it as. An NV12
+    /// one is converted once and kept while it is the latest asked for.
     pub fn latest(&self) -> Option<Arc<Frame>> {
-        match &self.playout {
-            Some(p) => {
-                p.lock().unwrap().shown(playout::clock()).or_else(|| self.frame.lock().unwrap().clone())
-            }
-            None => self.frame.lock().unwrap().clone(),
+        match self.latest_picture()? {
+            InputPicture::Rgba(f) => Some(f),
+            InputPicture::Nv12(n) => Some(self.rgba_of(&n)),
         }
+    }
+
+    /// The latest picture in the form it came in.
+    pub fn latest_picture(&self) -> Option<InputPicture> {
+        // A network input played by stream time shows the picture due now.
+        if let Some(p) = &self.playout
+            && let Some(shown) = p.lock().unwrap().shown(playout::clock())
+        {
+            return Some(shown);
+        }
+        self.frame.lock().unwrap().clone()
+    }
+
+    /// `n` as RGBA on the processor, made once however many ask.
+    pub fn rgba_of(&self, n: &Arc<Nv12>) -> Arc<Frame> {
+        let mut slot = self.converted.lock().unwrap();
+        if let Some((from, f)) = &*slot
+            && std::ptr::eq(from.as_ptr(), Arc::as_ptr(n))
+        {
+            return f.clone();
+        }
+        let mut f = Frame::for_overwrite(n.w, n.h);
+        n.to_rgba(&mut f);
+        let f = Arc::new(f);
+        *slot = Some((Arc::downgrade(n), f.clone()));
+        f
+    }
+
+    /// What the decoder said its pictures are in, once it has.
+    pub(crate) fn set_matrix(&self, m: Matrix) {
+        self.matrix.store(if m == Matrix::Bt601 { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    /// The matrix to read the decoder's pictures in: what it said, and BT.709
+    /// for the first pictures if its log is late.
+    fn matrix(&self) -> Matrix {
+        if self.matrix.load(Ordering::Relaxed) == 2 { Matrix::Bt601 } else { Matrix::Bt709 }
     }
 
     pub fn seq(&self) -> u64 {
@@ -268,12 +329,12 @@ impl InputRt {
     pub fn show(&self, f: Option<Arc<Frame>>) {
         let mut slot = self.frame.lock().unwrap();
         let same = match (&*slot, &f) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(InputPicture::Rgba(a)), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
         };
         if !same {
-            *slot = f;
+            *slot = f.map(InputPicture::Rgba);
             self.seq.fetch_add(1, Ordering::Release);
         }
     }
@@ -281,11 +342,36 @@ impl InputRt {
     /// Returns the buffer it replaced when nobody else still uses it.
     pub fn publish(&self, f: Frame) -> Option<Frame> {
         if let Some(p) = &self.playout {
-            return p.lock().unwrap().picture(playout::clock(), f);
+            return p.lock().unwrap().picture(playout::clock(), InputPicture::Rgba(Arc::new(f)));
         }
-        let old = self.frame.lock().unwrap().replace(Arc::new(f));
+        let old = self.frame.lock().unwrap().replace(InputPicture::Rgba(Arc::new(f)));
         self.seq.fetch_add(1, Ordering::Release);
-        old.and_then(|a| Arc::try_unwrap(a).ok())
+        match old {
+            Some(InputPicture::Rgba(a)) => Arc::try_unwrap(a).ok(),
+            _ => None,
+        }
+    }
+
+    /// `publish` for a picture the decoder piped as NV12, read in the matrix
+    /// its log named.
+    pub(crate) fn publish_nv12(&self, mut n: Nv12) -> Option<Nv12> {
+        n.matrix = self.matrix();
+        let size = self.source_size.load(Ordering::Relaxed);
+        if size != 0 {
+            n.fit = crate::nv12::fitted((size >> 32) as usize, (size & 0xffff_ffff) as usize, n.w, n.h);
+        }
+        if let Some(p) = &self.playout {
+            // The playout keeps RGBA buffers for reuse only; an NV12 one is
+            // made anew, which costs an allocation, not a copy.
+            p.lock().unwrap().picture(playout::clock(), InputPicture::Nv12(Arc::new(n)));
+            return None;
+        }
+        let old = self.frame.lock().unwrap().replace(InputPicture::Nv12(Arc::new(n)));
+        self.seq.fetch_add(1, Ordering::Release);
+        match old {
+            Some(InputPicture::Nv12(a)) => Arc::try_unwrap(a).ok(),
+            _ => None,
+        }
     }
 
     /// Time left, up to the out point if there is one.
@@ -379,16 +465,126 @@ fn live_probe() -> [&'static str; 2] {
     ["-analyzeduration", "500000"]
 }
 
-pub(crate) fn fit_filter(w: usize, h: usize, fps: u32) -> String {
-    format!("fps={fps},{}", fit_scale(w, h))
+/// What an input's ffmpeg pipes: RGBA is 4 bytes a pixel and costs ffmpeg a
+/// conversion on the processor, NV12 is 1.5 bytes and no conversion at all
+/// (the mixer makes the RGBA where it draws, see `InputPicture`). The choice
+/// is made here, for every input that has a decoder:
+///
+/// - NV12 only while the mixer composes on the graphics card (`on_card`):
+///   the processor's compositor works on RGBA, so with no card, or a lost
+///   one, inputs started from then on pipe RGBA as before. A source already
+///   running when the card is lost keeps piping NV12 until it restarts, and
+///   is converted on the processor meanwhile.
+/// - NV12 when the picture has no alpha. A source that does not fill the
+///   picture (a 4:3 camera in a 16:9 project) leaves bars, which are
+///   transparent as in the RGBA chain: the picture carries where it lies
+///   (`Nv12::fit`, worked out from the size in ffmpeg's log).
+/// - RGBA for everything else: a file with an alpha channel (or one not
+///   known yet), image sequences, DVDs, replays.
+///
+/// Pictures without whole chroma blocks (an odd size) stay RGBA.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Pipe {
+    Rgba,
+    Nv12,
 }
 
-/// Fits a picture into `w`×`h` without touching its timing.
-pub(crate) fn fit_scale(w: usize, h: usize) -> String {
-    format!(
-        "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,\
-         format=rgba,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0"
-    )
+/// Whether the mixer composes on the card, for inputs started before it
+/// has said otherwise: the card is wanted until the mixer finds it is not.
+static ON_CARD: AtomicBool = AtomicBool::new(true);
+
+/// The mixer's word on whether it composes on the card, for the inputs
+/// started from now on and (see `InputRt::on_card`) those running.
+pub(crate) fn composing_on_card(on: bool, rts: impl IntoIterator<Item = Arc<InputRt>>) {
+    ON_CARD.store(on, Ordering::Relaxed);
+    for rt in rts {
+        rt.on_card.store(on, Ordering::Relaxed);
+    }
+}
+
+impl Pipe {
+    /// A camera, stream or screen: no alpha.
+    pub fn live(on_card: bool, w: usize, h: usize) -> Pipe {
+        if on_card && w.is_multiple_of(2) && h.is_multiple_of(2) && w >= 2 && h >= 2 {
+            Pipe::Nv12
+        } else {
+            Pipe::Rgba
+        }
+    }
+
+    /// A file, once ffprobe has said what it holds: a picture with no alpha.
+    pub fn file(on_card: bool, look: Option<&decode::Look>, w: usize, h: usize) -> Pipe {
+        match look {
+            Some(l) if l.opaque => Pipe::live(on_card, w, h),
+            _ => Pipe::Rgba,
+        }
+    }
+
+    pub fn pix_fmt(self) -> &'static str {
+        match self {
+            Pipe::Rgba => "rgba",
+            Pipe::Nv12 => "nv12",
+        }
+    }
+
+    pub fn bytes(self, w: usize, h: usize) -> usize {
+        match self {
+            Pipe::Rgba => w * h * 4,
+            Pipe::Nv12 => w * h + w * h / 2,
+        }
+    }
+}
+
+/// The buffer a pipe is read into, then handed to the input.
+pub(crate) enum Slot {
+    Rgba(Frame),
+    Nv12(Nv12),
+}
+
+impl Slot {
+    pub fn new(pipe: Pipe, w: usize, h: usize) -> Slot {
+        match pipe {
+            Pipe::Rgba => Slot::Rgba(Frame::new(w, h)),
+            Pipe::Nv12 => Slot::Nv12(Nv12::for_overwrite(w, h)),
+        }
+    }
+
+    /// Where the next picture is read to.
+    pub fn bytes(&mut self) -> &mut [u8] {
+        match self {
+            Slot::Rgba(f) => &mut f.data,
+            Slot::Nv12(n) => &mut n.data,
+        }
+    }
+
+    /// Shows the picture, and returns what is free to be read into next.
+    pub fn publish(self, rt: &InputRt, w: usize, h: usize) -> Slot {
+        match self {
+            Slot::Rgba(f) => Slot::Rgba(rt.publish(f).unwrap_or_else(|| Frame::new(w, h))),
+            Slot::Nv12(n) => Slot::Nv12(rt.publish_nv12(n).unwrap_or_else(|| Nv12::for_overwrite(w, h))),
+        }
+    }
+}
+
+pub(crate) fn fit_filter(w: usize, h: usize, fps: u32, pipe: Pipe) -> String {
+    format!("fps={fps},{}", fit_scale(w, h, pipe))
+}
+
+/// Fits a picture into `w`×`h` without touching its timing. NV12 stays in
+/// the matrix of the source (read from the log, see `Matrix`), brought to
+/// limited range: ffmpeg then only repacks it, where a conversion to another
+/// matrix costs it more than the RGBA chain did.
+pub(crate) fn fit_scale(w: usize, h: usize, pipe: Pipe) -> String {
+    match pipe {
+        Pipe::Rgba => format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,\
+             format=rgba,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0"
+        ),
+        Pipe::Nv12 => format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:\
+             flags=fast_bilinear:out_range=tv,format=nv12,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+        ),
+    }
 }
 
 /// `hardware` allows decoding on the graphics card where it pays off.
@@ -421,7 +617,7 @@ pub fn start_seeded(
     } else {
         InputRt::new(has_audio, !waits)
     };
-    *rt.frame.lock().unwrap() = seed;
+    *rt.frame.lock().unwrap() = seed.map(InputPicture::Rgba);
     if let Some(r) = resume {
         if waits {
             rt.playing.store(r.playing, Ordering::Relaxed);
@@ -811,6 +1007,9 @@ fn run_telestrator(rt: &InputRt, w: usize, h: usize) {
 /// the last line.
 pub(crate) fn watch_log(rt: &Arc<InputRt>, child: &mut Child) -> Arc<Mutex<String>> {
     let last = Arc::new(Mutex::new(String::new()));
+    // A new process may open another source: its log says again.
+    rt.matrix.store(0, Ordering::Relaxed);
+    rt.source_size.store(0, Ordering::Relaxed);
     if let Some(err) = child.stderr.take() {
         let (rt, sink) = (rt.clone(), last.clone());
         thread::spawn(move || {
@@ -821,6 +1020,16 @@ pub(crate) fn watch_log(rt: &Arc<InputRt>, child: &mut Child) -> Arc<Mutex<Strin
                     rt.dur_ms.store(ms, Ordering::Relaxed);
                 }
                 in_output |= line.starts_with("Output #");
+                // The first picture stream opened tells what the pipe's NV12 is in.
+                if !in_output
+                    && rt.matrix.load(Ordering::Relaxed) == 0
+                    && let Some(m) = Matrix::from_stream_line(&line)
+                {
+                    rt.set_matrix(m);
+                    if let Some((sw, sh)) = crate::nv12::stream_size(&line) {
+                        rt.source_size.store(((sw as u64) << 32) | sh as u64, Ordering::Relaxed);
+                    }
+                }
                 if let (false, Some((n, ms))) = (in_output, parse_chapter(&line)) {
                     let mut chapters = rt.chapters.lock().unwrap();
                     if n == 0 {
@@ -959,7 +1168,8 @@ pub(crate) fn run_capture(
     fps: u32,
     card: Option<Hardware>,
 ) {
-    let size = w * h * 4;
+    let pipe = Pipe::live(rt.on_card.load(Ordering::Relaxed), w, h);
+    let size = pipe.bytes(w, h);
     let mut state = CardState::new(card.is_some());
     while !rt.stopped() {
         let session_card = card.filter(|_| state.on_card);
@@ -977,12 +1187,12 @@ pub(crate) fn run_capture(
             rt.audio.as_ref().inspect(|r| r.clear());
         }
         if timed {
-            let fit = format!("fps={fps}:start_time=0,{}", fit_scale(w, h));
+            let fit = format!("fps={fps}:start_time=0,{}", fit_scale(w, h, pipe));
             cmd.args(["-map", "0:v:0", "-vf", &fit, "-fps_mode", "cfr"]);
         } else {
-            cmd.args(["-map", "0:v:0", "-vf", &fit_filter(w, h, fps)]);
+            cmd.args(["-map", "0:v:0", "-vf", &fit_filter(w, h, fps, pipe)]);
         }
-        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+        cmd.args(["-f", "rawvideo", "-pix_fmt", pipe.pix_fmt(), "pipe:1"]);
         // Sound leaves over a local socket: stdout already carries pictures.
         let audio_port = rt.audio.as_ref().and_then(|_| TcpListener::bind("127.0.0.1:0").ok());
         if let Some(port) = audio_port.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port()) {
@@ -1023,17 +1233,17 @@ pub(crate) fn run_capture(
                 }
             });
         }
-        let mut buf = Frame::new(w, h);
+        let mut buf = Slot::new(pipe, w, h);
         let mut got_any = false;
         while !rt.stopped() {
-            if out.read_exact(&mut buf.data[..size]).is_err() {
+            if out.read_exact(&mut buf.bytes()[..size]).is_err() {
                 break;
             }
             if !got_any {
                 got_any = true;
                 rt.clear_status();
             }
-            buf = rt.publish(buf).unwrap_or_else(|| Frame::new(w, h));
+            buf = buf.publish(rt, w, h);
         }
         over.store(true, Ordering::Relaxed);
         rt.kill_children();
@@ -1131,6 +1341,170 @@ mod tests {
 
     fn secs(s: u64) -> Next {
         Next::After(Duration::from_secs(s))
+    }
+
+    fn have_ffmpeg() -> bool {
+        let found = ffmpeg().arg("-version").stdout(Stdio::null()).status().is_ok_and(|s| s.success());
+        if !found {
+            eprintln!("test sauté : pas de ffmpeg");
+        }
+        found
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < until, "{what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The colour of a source (BT.709 here, as the log of a generated colour
+    /// says) comes through a live capture as NV12 and is the colour asked for.
+    #[test]
+    fn a_live_source_arrives_as_nv12_and_reads_as_its_colour() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let rt = InputRt::new(false, true);
+        rt.on_card.store(true, Ordering::Relaxed);
+        let worker = rt.clone();
+        // 1280x720 untagged: HD, so BT.709 by the size. A colour made in 709.
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xBF4020:s=1280x720:r=30,format=rgb24,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+        ];
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        thread::spawn(move || run_capture(&worker, args, 640, 360, 30, None));
+        wait_for("pictures from the capture", || rt.seq() >= 3);
+        let Some(InputPicture::Nv12(n)) = rt.latest_picture() else { panic!("not NV12") };
+        assert_eq!((n.w, n.h, n.data.len()), (640, 360, 640 * 360 * 3 / 2));
+        assert_eq!(n.matrix, Matrix::Bt709);
+        let rgba = rt.rgba_of(&n);
+        let mid = (180 * 640 + 320) * 4;
+        for (got, want) in rgba.data[mid..mid + 3].iter().zip([0xBF, 0x40, 0x20]) {
+            assert!((*got as i32 - want).abs() <= 3, "{:?}", &rgba.data[mid..mid + 3]);
+        }
+        assert!(Arc::ptr_eq(&rgba, &rt.rgba_of(&n)), "converted once however many ask");
+        rt.shutdown();
+    }
+
+    /// What is piped follows what composes: NV12 only on the card, and only
+    /// for even sizes. A running source is told when that changes.
+    #[test]
+    fn nv12_is_piped_only_while_the_card_composes() {
+        assert_eq!(Pipe::live(true, 1920, 1080), Pipe::Nv12);
+        assert_eq!(Pipe::live(false, 1920, 1080), Pipe::Rgba, "the processor composes RGBA");
+        assert_eq!(Pipe::live(true, 1921, 1080), Pipe::Rgba, "no whole chroma blocks");
+        let opaque = decode::Look { opaque: true };
+        let alpha = decode::Look { opaque: false };
+        assert_eq!(Pipe::file(true, Some(&opaque), 640, 360), Pipe::Nv12);
+        assert_eq!(Pipe::file(false, Some(&opaque), 640, 360), Pipe::Rgba);
+        assert_eq!(Pipe::file(true, Some(&alpha), 640, 360), Pipe::Rgba);
+        assert_eq!(Pipe::file(true, None, 640, 360), Pipe::Rgba, "unknown is safe");
+        let rt = InputRt::new(false, true);
+        composing_on_card(false, [rt.clone()]);
+        assert!(!rt.on_card.load(Ordering::Relaxed));
+        composing_on_card(true, [rt.clone()]);
+        assert!(rt.on_card.load(Ordering::Relaxed));
+    }
+
+    /// A 4:3 picture in a 16:9 output has see-through bars on NV12 as it has
+    /// on RGBA, in the same place (to the chroma's even offset), live and from
+    /// a file.
+    #[test]
+    fn the_bars_of_a_picture_that_does_not_fill_the_output_are_clear_on_nv12() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("livecraft-bars-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("boxed.mp4").to_string_lossy().into_owned();
+        let made = ffmpeg()
+            .args(["-y", "-f", "lavfi", "-i", "testsrc2=s=480x360:r=25:d=1"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", &file])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let (w, h) = (640, 360);
+        // The columns left clear in the middle row.
+        let clear =
+            |f: &Frame| -> Vec<bool> { (0..w).map(|x| f.data[(h / 2 * w + x) * 4 + 3] == 0).collect() };
+        let run = |nv12: bool, live: bool| {
+            let rt = InputRt::new(false, true);
+            rt.on_card.store(nv12, Ordering::Relaxed);
+            let worker = rt.clone();
+            let name = file.clone();
+            if live {
+                let args = vec!["-i".to_string(), name];
+                thread::spawn(move || run_capture(&worker, args, w, h, 25, None));
+            } else {
+                let spec = playback::Spec::file(name, true, 0, 0, 1.0, false);
+                thread::spawn(move || playback::run_file(&worker, spec, w, h, 25, None));
+            }
+            wait_for("pictures", || rt.seq() >= 8);
+            // Once the log has been read, which comes before a few pictures.
+            let picture = rt.latest_picture();
+            assert_eq!(matches!(picture, Some(InputPicture::Nv12(_))), nv12);
+            let f = rt.latest().unwrap();
+            rt.shutdown();
+            f
+        };
+        let reference = clear(&run(false, true));
+        assert!(reference[0] && reference[79] && !reference[81] && !reference[w - 81] && reference[w - 1]);
+        for live in [true, false] {
+            let bars = clear(&run(true, live));
+            let off = bars.iter().zip(&reference).filter(|(a, b)| a != b).count();
+            assert!(off <= 2, "live {live}: {off} columns differ from the RGBA chain's bars");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file with alpha stays RGBA, and the pipe really is what the choice says.
+    #[test]
+    fn a_file_is_piped_as_nv12_only_without_alpha() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("livecraft-pipe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, size: &str, codec: &[&str]| {
+            let file = dir.join(name).to_string_lossy().into_owned();
+            let made = ffmpeg()
+                .args(["-y", "-f", "lavfi", "-i", &format!("testsrc2=s={size}:r=25:d=1")])
+                .args(codec)
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            file
+        };
+        let plain = make("plain.mp4", "640x360", &["-c:v", "libx264", "-pix_fmt", "yuv420p"]);
+        let boxed = make("boxed.mp4", "480x360", &["-c:v", "libx264", "-pix_fmt", "yuv420p"]);
+        let alpha = make(
+            "alpha.mov",
+            "640x360",
+            &["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"],
+        );
+        let pipe = |file: &str| {
+            playback::Spec::file(file.to_string(), false, 0, 0, 1.0, false).pipe_for_test(true, 640, 360)
+        };
+        assert_eq!(pipe(&plain), Pipe::Nv12);
+        assert_eq!(pipe(&boxed), Pipe::Nv12, "its bars are clear, see `Nv12::fit`");
+        assert_eq!(pipe(&alpha), Pipe::Rgba, "it has alpha");
+        assert_eq!(pipe(&dir.join("missing.mp4").to_string_lossy()), Pipe::Rgba, "unknown is safe");
+        // And the file plays, as NV12, through the real player.
+        let rt = InputRt::new(false, true);
+        rt.on_card.store(true, Ordering::Relaxed);
+        let worker = rt.clone();
+        let spec = playback::Spec::file(plain, true, 0, 0, 1.0, false);
+        thread::spawn(move || playback::run_file(&worker, spec, 640, 360, 25, None));
+        wait_for("pictures from the file", || rt.seq() >= 3);
+        assert!(matches!(rt.latest_picture(), Some(InputPicture::Nv12(_))));
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

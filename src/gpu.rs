@@ -62,10 +62,12 @@ enum Pass {
     Mask,
     Luma,
     Chroma,
+    /// An input's NV12 planes into RGBA.
+    FromNv12,
 }
 
 impl Pass {
-    const ALL: [Pass; 12] = [
+    const ALL: [Pass; 13] = [
         Pass::Blit,
         Pass::Fill,
         Pass::Mix,
@@ -78,6 +80,7 @@ impl Pass {
         Pass::Mask,
         Pass::Luma,
         Pass::Chroma,
+        Pass::FromNv12,
     ];
 
     fn entry(self) -> &'static str {
@@ -94,6 +97,7 @@ impl Pass {
             Pass::Mask => "fs_mask",
             Pass::Luma => "fs_luma",
             Pass::Chroma => "fs_chroma",
+            Pass::FromNv12 => "fs_nv12",
         }
     }
 
@@ -317,7 +321,7 @@ struct Tex {
 
 impl Tex {
     fn bytes(&self) -> usize {
-        self.w * self.h * if self.format == FORMAT { 4 } else { 1 }
+        self.w * self.h * bytes_per_texel(self.format)
     }
 
     fn extent(&self) -> wgpu::Extent3d {
@@ -325,8 +329,18 @@ impl Tex {
     }
 }
 
+fn bytes_per_texel(format: wgpu::TextureFormat) -> usize {
+    match format {
+        FORMAT => 4,
+        wgpu::TextureFormat::Rg8Unorm => 2,
+        _ => 1,
+    }
+}
+
 /// A finished picture, on the card, in memory, or both: each side is made
-/// from the other only when someone asks for it.
+/// from the other only when someone asks for it. An input's NV12 picture is a
+/// third form, made into the other two when asked: on the card by a pass over
+/// its planes, in memory by the processor's own conversion.
 #[derive(Clone)]
 pub struct Pic(Rc<PicData>);
 
@@ -335,15 +349,21 @@ struct PicData {
     h: usize,
     tex: OnceCell<Rc<Tex>>,
     frame: OnceCell<Arc<Frame>>,
+    nv12: Option<Arc<Nv12>>,
 }
 
 impl Pic {
     fn of_frame(f: Arc<Frame>) -> Pic {
-        Pic(Rc::new(PicData { w: f.w, h: f.h, tex: OnceCell::new(), frame: OnceCell::from(f) }))
+        Pic(Rc::new(PicData { w: f.w, h: f.h, tex: OnceCell::new(), frame: OnceCell::from(f), nv12: None }))
     }
 
     fn of_tex(t: Rc<Tex>) -> Pic {
-        Pic(Rc::new(PicData { w: t.w, h: t.h, tex: OnceCell::from(t), frame: OnceCell::new() }))
+        Pic(Rc::new(PicData { w: t.w, h: t.h, tex: OnceCell::from(t), frame: OnceCell::new(), nv12: None }))
+    }
+
+    fn of_nv12(n: Arc<Nv12>) -> Pic {
+        let (w, h) = (n.w, n.h);
+        Pic(Rc::new(PicData { w, h, tex: OnceCell::new(), frame: OnceCell::new(), nv12: Some(n) }))
     }
 }
 
@@ -465,10 +485,15 @@ impl Work {
             return t;
         }
         debug_assert!(f.w <= max && f.h <= max, "shrunk by `Painter::source`");
-        let t = self.texture(f.w, f.h, FORMAT);
-        let row = f.w * 4;
+        self.upload_plane(&f.data, f.w, f.h, FORMAT)
+    }
+
+    /// A picture's bytes, rows packed, as a texture of `format`.
+    fn upload_plane(&self, data: &[u8], w: usize, h: usize, format: wgpu::TextureFormat) -> Rc<Tex> {
+        let t = self.texture(w, h, format);
+        let row = w * bytes_per_texel(format);
         let stride = row.div_ceil(256) * 256;
-        let size = (stride * f.h) as u64;
+        let size = (stride * h) as u64;
         let buffer = self.upload_buffer(size);
         if let Some(mut view) =
             wgpu::BufferSize::new(size).and_then(|n| self.dev.queue.write_buffer_with(&buffer, 0, n))
@@ -485,7 +510,7 @@ impl Work {
             }
             parts.push(Band(rest));
             parts.into_par_iter().enumerate().for_each(|(n, Band(mut part))| {
-                for (r, src) in f.data[n * ROWS * row..].chunks(row).take(ROWS).enumerate() {
+                for (r, src) in data[n * ROWS * row..].chunks(row).take(ROWS).enumerate() {
                     part.slice(r * stride..r * stride + row).copy_from_slice(src);
                 }
             });
@@ -495,7 +520,7 @@ impl Work {
             let layout = wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(stride as u32),
-                rows_per_image: Some(f.h as u32),
+                rows_per_image: Some(h as u32),
             };
             e.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo { buffer: &buffer, layout },
@@ -526,7 +551,32 @@ impl Work {
     }
 
     fn tex(&self, p: &Pic) -> Rc<Tex> {
-        p.0.tex.get_or_init(|| self.upload(p.0.frame.get().expect("a picture lives somewhere"))).clone()
+        p.0.tex
+            .get_or_init(|| match (p.0.frame.get(), &p.0.nv12) {
+                (Some(f), _) => self.upload(f),
+                (None, Some(n)) => self.convert_nv12(n),
+                (None, None) => unreachable!("a picture lives somewhere"),
+            })
+            .clone()
+    }
+
+    /// An input's NV12 as RGBA on the card: the two planes go up as they are
+    /// and one pass makes the picture, with the same sums as `Nv12::to_rgba`.
+    fn convert_nv12(&self, n: &Nv12) -> Rc<Tex> {
+        let (w, h) = (n.w, n.h);
+        let (luma, chroma) = n.data.split_at(w * h);
+        let luma = self.upload_plane(luma, w, h, wgpu::TextureFormat::R8Unorm);
+        let chroma = self.upload_plane(chroma, w / 2, h / 2, wgpu::TextureFormat::Rg8Unorm);
+        let out = self.texture(w, h, FORMAT);
+        let k = n.matrix.factors();
+        let params = Params {
+            rect: n.fit.map(|v| v as f32),
+            shift: [k[0], k[1], k[2], k[3]],
+            flags: [k[4] as u32, 0, 0, 0],
+            ..Params::default()
+        };
+        self.draw(&out, Pass::FromNv12, [0, 0, w, h], &params, [Some(&luma), Some(&chroma), None], None);
+        out
     }
 
     fn clear(&self, target: &Tex) {
@@ -1142,6 +1192,12 @@ impl Painter {
     pub fn frame(&mut self, p: &Pic) -> Arc<Frame> {
         p.0.frame
             .get_or_init(|| {
+                // An input's NV12 not yet on the card needs no trip there.
+                if let (None, Some(n)) = (p.0.tex.get(), &p.0.nv12) {
+                    let mut f = Frame::for_overwrite(n.w, n.h);
+                    n.to_rgba(&mut f);
+                    return Arc::new(f);
+                }
                 let tex = self.work.tex(p);
                 let back = self.work.start_readback(&tex);
                 let mut f = Frame::for_overwrite(tex.w, tex.h);
@@ -1329,6 +1385,22 @@ impl canvas::Painter for Painter {
         }
         self.sources.retain(|_, p| p.strong_count() > 0);
         let pic = Pic::of_frame(f);
+        self.sources.insert(key, Rc::downgrade(&pic.0));
+        pic
+    }
+
+    fn source_nv12(&mut self, n: Arc<Nv12>, rgba: &dyn Fn() -> Arc<Frame>) -> Pic {
+        let max = self.work.dev.max_side;
+        if n.w > max || n.h > max || n.w < 2 || n.h < 2 {
+            return self.source(rgba());
+        }
+        let key = Arc::as_ptr(&n) as usize;
+        // While the entry lives it holds the picture, so the address is its own.
+        if let Some(p) = self.sources.get(&key).and_then(Weak::upgrade) {
+            return Pic(p);
+        }
+        self.sources.retain(|_, p| p.strong_count() > 0);
+        let pic = Pic::of_nv12(n);
         self.sources.insert(key, Rc::downgrade(&pic.0));
         pic
     }

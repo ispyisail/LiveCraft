@@ -411,3 +411,48 @@ fn fs_chroma(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let m1 = block_mean(x + 2, y);
     return vec4<f32>(level(ku, m0, 128), level(kv, m0, 128), level(ku, m1, 128), level(kv, m1, 128));
 }
+
+// An input's NV12 as RGBA, as `Nv12::to_rgba` does it, sum for sum: luma in
+// `a` (a byte a pixel), blue and red differences in `b` (half the size, two
+// bytes a pixel). Each difference is found between the four chroma samples
+// around the pixel, weighted 9, 3, 3 and 1 sixteenths. The factors come with
+// the pass: luma, red from V, green from U and from V in `shift`, blue from U
+// in `flags.x`.
+fn near(i: i32, n: i32) -> vec3<i32> {
+    let c = i / 2;
+    if (i % 2 == 0) {
+        return vec3<i32>(max(c - 1, 0), min(c, n - 1), 3);
+    }
+    return vec3<i32>(min(c, n - 1), min(c + 1, n - 1), 1);
+}
+
+fn chroma_at(x: i32, y: i32) -> vec2<i32> {
+    let size = vec2<i32>(textureDimensions(b));
+    let nx = near(x, size.x);
+    let ny = near(y, size.y);
+    let c00 = vec2<i32>(texel(b, nx.x, ny.x).rg);
+    let c10 = vec2<i32>(texel(b, nx.y, ny.x).rg);
+    let c01 = vec2<i32>(texel(b, nx.x, ny.y).rg);
+    let c11 = vec2<i32>(texel(b, nx.y, ny.y).rg);
+    let top = c00 * (4 - nx.z) + c10 * nx.z;
+    let bottom = c01 * (4 - nx.z) + c11 * nx.z;
+    return (top * (4 - ny.z) + bottom * ny.z + vec2<i32>(8)) >> vec2<u32>(4u);
+}
+
+@fragment
+fn fs_nv12(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    // `rect` holds where the picture lies; the padding around it is clear.
+    if (pos.x < P.rect.x || pos.x >= P.rect.z || pos.y < P.rect.y || pos.y >= P.rect.w) {
+        return vec4<f32>(0.0);
+    }
+    let x = i32(pos.x);
+    let y = i32(pos.y);
+    let uv = chroma_at(x, y) - vec2<i32>(128);
+    let luma = (i32(texel(a, x, y).r) - 16) * P.shift.x + 32768;
+    let rgb = vec3<i32>(
+        luma + P.shift.y * uv.y,
+        luma - P.shift.z * uv.x - P.shift.w * uv.y,
+        luma + i32(P.flags.x) * uv.x,
+    ) >> vec3<u32>(16u);
+    return put(vec4<u32>(vec3<u32>(clamp(rgb, vec3<i32>(0), vec3<i32>(255))), 255u));
+}

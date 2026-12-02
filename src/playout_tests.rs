@@ -2,15 +2,17 @@ use crate::audio::{FRAMES, fill};
 use crate::clock::Drift;
 use crate::frame::Frame;
 use crate::playout::{MARGIN, MOST, Playout};
-use crate::sources::{AUDIO_RATE, Ring};
+use crate::sources::{AUDIO_RATE, InputPicture, Ring};
+use std::sync::Arc;
 
-fn picture_n(n: u32) -> Frame {
+fn picture_n(n: u32) -> InputPicture {
     let mut f = Frame::new(8, 8);
     f.data[..4].copy_from_slice(&n.to_le_bytes());
-    f
+    InputPicture::Rgba(Arc::new(f))
 }
 
-fn number(f: &Frame) -> u32 {
+fn number(p: &InputPicture) -> u32 {
+    let InputPicture::Rgba(f) = p else { panic!("not RGBA") };
     u32::from_le_bytes(f.data[..4].try_into().unwrap())
 }
 

@@ -13,7 +13,7 @@ static SPARE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 const SPARE_MOST: usize = 24;
 const SPARE_FROM: usize = 1 << 20;
 
-fn spare(len: usize) -> Option<Vec<u8>> {
+pub(crate) fn spare(len: usize) -> Option<Vec<u8>> {
     if len < SPARE_FROM {
         return None;
     }
@@ -41,15 +41,24 @@ impl Clone for Frame {
     }
 }
 
+/// Keeps a big buffer for the next picture of its length, RGBA or NV12: the
+/// pool is keyed by size, and a size has a different length in each format
+/// (4 bytes a pixel, or 1.5). Where two sizes do share a length a buffer
+/// serves either, as it carries no format and whoever takes one either clears
+/// it or writes all of it.
+pub(crate) fn recycle(data: Vec<u8>) {
+    if data.len() >= SPARE_FROM {
+        let mut list = SPARE.lock().unwrap();
+        if list.len() >= SPARE_MOST {
+            list.remove(0);
+        }
+        list.push(data);
+    }
+}
+
 impl Drop for Frame {
     fn drop(&mut self) {
-        if self.data.len() >= SPARE_FROM {
-            let mut list = SPARE.lock().unwrap();
-            if list.len() >= SPARE_MOST {
-                list.remove(0);
-            }
-            list.push(std::mem::take(&mut self.data));
-        }
+        recycle(std::mem::take(&mut self.data));
     }
 }
 
