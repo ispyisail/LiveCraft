@@ -122,7 +122,7 @@ impl App {
         if append {
             match read_any(&path) {
                 Ok(p) => self.engine.append_project(p),
-                Err(e) => self.say(t!("bars.unreadable_project", error = e)),
+                Err(e) => self.say(unreadable(&path, &e)),
             }
         } else {
             self.open_path(path);
@@ -140,15 +140,18 @@ impl App {
                 self.saved.last_file = Some(path.clone());
                 self.after_load(Some(path), None);
             }
-            Err(e) => self.say(t!("bars.unreadable_project", error = e)),
+            Err(e) => self.say(unreadable(&path, &e)),
         }
     }
 
     /// A project from outside, dropped on the window or handed over by a later
     /// start, replaces the desk: it asks first, and never gets past the padlock.
+    /// A file that cannot be read is reported at once, without asking.
     pub(super) fn open_from_outside(&mut self, path: String) {
         if self.with(|s| s.padlock) {
             self.say(t!("inputs.locked_open_project"));
+        } else if let Err(msg) = check_readable(&path) {
+            self.say(msg);
         } else if self.with(|s| s.project.inputs.is_empty()) {
             self.open_path(path);
         } else {
@@ -432,4 +435,25 @@ pub(super) fn read_project(path: &str) -> Result<Project, String> {
             p.migrate();
             p
         })
+}
+
+/// Why a named project did not open, with its file name and the reader's
+/// message (serde gives the line and column). Also written to stderr, so that
+/// a start from a terminal or a script shows it too.
+pub(super) fn unreadable(path: &str, error: &str) -> String {
+    // The full name, extension included: `show.json` and `show.livecraft` are different files.
+    let name =
+        std::path::Path::new(path).file_name().map_or(path.to_string(), |n| n.to_string_lossy().into_owned());
+    let msg = t!("bars.unreadable_project", file = name, error = error);
+    eprintln!("{msg}");
+    msg
+}
+
+/// A `.vmix` is imported elsewhere; anything else must be a readable project
+/// before the desk is touched.
+pub(super) fn check_readable(path: &str) -> Result<(), String> {
+    if path.to_lowercase().ends_with(".vmix") {
+        return Ok(());
+    }
+    read_project(path).map(|_| ()).map_err(|e| unreadable(path, &e))
 }

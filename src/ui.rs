@@ -515,13 +515,15 @@ impl App {
                     saved.project = p;
                     saved.last_file = Some(path);
                 }
-                Err(e) => failed = Some(t!("bars.unreadable_project", error = e)),
+                Err(e) => failed = Some((path, e)),
             }
         }
         let mut app = Self::assemble(cc, saved, shot_path, open, imported, import_report, remote);
         app.current_file = current_file;
-        if let Some(e) = failed {
-            app.say(e);
+        // Built once the language is set: the file is named, the reason given, and
+        // the desk shows the last session, which the notice says.
+        if let Some((file, e)) = failed {
+            app.say_held(format!("{}. {}", bars::unreadable(&file, &e), t!("bars.last_session_shown")));
         } else if backed_up {
             app.say(t!("bars.session_backed_up"));
         }
@@ -697,6 +699,13 @@ impl App {
 
     fn say(&mut self, msg: impl Into<String>) {
         self.message = Some((msg.into(), Instant::now()));
+    }
+
+    /// For a notice that must not be missed, such as a project that did not open
+    /// at start: the status line drops a message 12 seconds after it was set, so
+    /// this one is set a minute ahead and stays about a minute and a quarter.
+    fn say_held(&mut self, msg: impl Into<String>) {
+        self.message = Some((msg.into(), Instant::now() + Duration::from_secs(60)));
     }
 
     fn call(&mut self, name: &str, a: &Args) {

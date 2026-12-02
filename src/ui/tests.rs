@@ -723,10 +723,16 @@ fn the_old_name_still_opens_old_files() {
     assert_eq!(session_to_read(current.clone(), older), current, "the new one wins from then on");
     let _ = std::fs::remove_dir_all(&dir);
 
+    // A real project file: a file that cannot be read is reported, not asked about.
+    let elsewhere = std::env::temp_dir().join(format!("livecraft-ailleurs-{}", std::process::id()));
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let old = elsewhere.join("ancienne.regie");
+    std::fs::write(&old, serde_json::to_vec(&small_project()).unwrap()).unwrap();
     let mut h = desk(small_project());
-    h.state_mut().add_file(std::path::Path::new("C:/ailleurs/ancienne.regie"));
+    h.state_mut().add_file(&old);
     assert!(h.state().confirm_open.is_some(), "still recognised as a project");
     end(h);
+    let _ = std::fs::remove_dir_all(&elsewhere);
 }
 
 /// The reported bug: running the tests replaced the person's desk with a
@@ -830,7 +836,42 @@ fn a_project_opened_from_explorer_saves_back_to_its_own_file() {
     let h = start(dir.join("absente.livecraft"));
     assert!(project(&h).inputs.is_empty(), "the session's desk stays");
     let said = h.state().message.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
-    assert!(said.starts_with("Projet illisible"), "{said}");
+    assert!(said.starts_with("Projet non ouvert"), "{said}");
+    assert!(said.contains("absente.livecraft") && said.contains("dernière session"), "{said}");
+    end(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_project_that_cannot_be_read_names_the_file_and_the_reason() {
+    let dir = std::env::temp_dir().join(format!("livecraft-unreadable-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let broken = dir.join("casse.livecraft");
+    std::fs::write(&broken, br#"{"inputs": ["#).unwrap();
+    let good = dir.join("bon.livecraft");
+    std::fs::write(&good, serde_json::to_vec(&small_project()).unwrap()).unwrap();
+    let broken_path = broken.to_string_lossy().into_owned();
+
+    // The reader keeps serde's message, with its line and column.
+    let err = bars::read_project(&broken_path).unwrap_err();
+    assert!(err.contains("line 1") && err.contains("column"), "{err}");
+    let msg = bars::unreadable(&broken_path, &err);
+    assert!(msg.contains("casse.livecraft") && msg.contains(&err), "{msg}");
+    let missing = dir.join("absente.livecraft").to_string_lossy().into_owned();
+    let err = bars::read_project(&missing).unwrap_err();
+    assert!(bars::unreadable(&missing, &err).contains("absente.livecraft"));
+    assert!(bars::read_project(&good.to_string_lossy()).is_ok(), "a valid file still loads");
+
+    // At start, the window says so and keeps the session's desk, as before.
+    let mut h = Harness::builder()
+        .with_size(vec2(2200.0, 1100.0))
+        .with_accessibility_check(false)
+        .build_eframe(move |cc| App::start(cc, saved(small_project()), None, "", Some(broken_path), false));
+    h.run_steps(4);
+    assert!(!project(&h).inputs.is_empty(), "the session's desk stays");
+    let said = said(&h);
+    assert!(said.contains("casse.livecraft") && said.contains("line 1"), "{said}");
+    assert!(said.contains("dernière session"), "{said}");
     end(h);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -871,8 +912,12 @@ fn a_double_click_opens_settings_only_when_the_click_is_harmless() {
 
 #[test]
 fn a_dropped_project_asks_first_and_respects_the_padlock() {
+    let elsewhere = std::env::temp_dir().join(format!("livecraft-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let dropped = elsewhere.join("emission.livecraft");
+    std::fs::write(&dropped, serde_json::to_vec(&small_project()).unwrap()).unwrap();
     let mut h = desk(small_project());
-    h.state_mut().add_file(std::path::Path::new("C:/ailleurs/emission.livecraft"));
+    h.state_mut().add_file(&dropped);
     assert!(h.state().confirm_open.is_some());
     h.run_steps(2);
     click(&mut h, "Annuler");
@@ -886,6 +931,7 @@ fn a_dropped_project_asks_first_and_respects_the_padlock() {
     h.run_steps(2);
     assert!(!h.state().confirm_new, "locked");
     end(h);
+    let _ = std::fs::remove_dir_all(&elsewhere);
 }
 
 /// Long enough for a window under test to take what it is handed.
