@@ -490,7 +490,7 @@ impl Engine {
                     });
                 }
             }
-            if let Some(i) = list.iter().position(|e| e.failure().is_some()) {
+            if let Some(i) = list.iter().position(|e| e.failure().is_some() && e.last_words_in()) {
                 let enc = list.remove(i);
                 match try_software(&enc, true) {
                     Some((replacement, said)) => {
@@ -518,7 +518,7 @@ impl Engine {
             *self.stream_started.lock().unwrap() = None;
         }
         let mut multi = self.multi.lock().unwrap();
-        if let Some(i) = multi.iter().position(|(_, e)| e.failure().is_some()) {
+        if let Some(i) = multi.iter().position(|(_, e)| e.failure().is_some() && e.last_words_in()) {
             let (id, enc) = multi.remove(i);
             match try_software(&enc, false) {
                 Some((replacement, said)) => {
@@ -533,7 +533,7 @@ impl Engine {
         }
         drop(multi);
         let mut srt = self.srt.lock().unwrap();
-        if let Some(i) = srt.iter().position(|(_, e)| e.failure().is_some()) {
+        if let Some(i) = srt.iter().position(|(_, e)| e.failure().is_some() && e.last_words_in()) {
             let (_, enc) = srt.remove(i);
             problem = Some(t!("outputs.srt_stopped", reason = enc.failure().unwrap_or_default()));
             finish_later(vec![enc], Duration::from_secs(2));
