@@ -240,6 +240,9 @@ pub fn base64_decode(s: &str) -> Vec<u8> {
 impl Engine {
     /// The whole state as XML, in the published shape.
     pub fn xml_state(&self) -> String {
+        // Read before the project: the window holds this lock while it reads
+        // the project, so taking it under `state` could leave both waiting.
+        let failure = self.output_failure.lock().unwrap().clone().unwrap_or_default();
         let s = self.state.lock().unwrap();
         let p = &s.project;
         let number =
@@ -322,7 +325,6 @@ impl Engine {
         ));
         // Why an output stopped by itself, until recording or streaming
         // starts again. Stream keys are masked, as on screen.
-        let failure = self.output_failure.lock().unwrap().clone().unwrap_or_default();
         let keys: Vec<String> = s.project.streams.iter().map(|d| d.key.trim().to_string()).collect();
         let failure = keys.iter().filter(|k| !k.is_empty()).fold(failure, |e, k| e.replace(k, "••••"));
         x.push_str(&format!("<outputError>{}</outputError>", esc(&failure)));
@@ -1029,5 +1031,50 @@ mod tests {
         assert!(ask_from_afar(&engine, &with_password).starts_with("HTTP/1.1 200"));
         assert_eq!(engine.state.lock().unwrap().project.program, Some(2), "the password still works");
         engine.shutdown();
+    }
+
+    /// The window reads why an output stopped and then the project, holding
+    /// the first while it reads the second. The API reading the project and
+    /// then the failure at the same moment must not leave both waiting on each
+    /// other: that froze the window and the API for good after a stream drop.
+    #[test]
+    fn the_failure_read_by_the_window_while_the_api_is_polled_does_not_freeze() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let engine = Engine::start(Project::blank());
+        *engine.output_failure.lock().unwrap() = Some("the stream stopped".into());
+        let stop = Arc::new(AtomicBool::new(false));
+        let polls: Vec<_> = (0..3)
+            .map(|_| {
+                let (engine, stop) = (engine.clone(), stop.clone());
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        engine.xml_state();
+                    }
+                })
+            })
+            .collect();
+        let mut stuck = 0;
+        for _ in 0..100 {
+            let failure = engine.output_failure.lock().unwrap();
+            // The window does other work in between: the API can start a read.
+            thread::sleep(Duration::from_millis(1));
+            let asked = Instant::now();
+            let got = loop {
+                if engine.state.try_lock().is_ok() {
+                    break true;
+                }
+                if asked.elapsed() > Duration::from_millis(500) {
+                    break false;
+                }
+                thread::yield_now();
+            };
+            drop(failure);
+            stuck += usize::from(!got);
+        }
+        stop.store(true, Ordering::Relaxed);
+        polls.into_iter().for_each(|p| p.join().unwrap());
+        engine.shutdown();
+        assert_eq!(stuck, 0, "the project stayed locked while the failure was held, {stuck} times in 100");
     }
 }
