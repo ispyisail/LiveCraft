@@ -134,6 +134,7 @@ impl Saved {
         match serde_json::from_slice::<Self>(&bytes) {
             Ok(mut saved) => {
                 saved.each_secret(secret::open);
+                saved.project.migrate();
                 saved
             }
             Err(_) => {
@@ -555,6 +556,8 @@ impl App {
             *d.lock().unwrap() = crate::platform::list_devices();
             if asks_ffmpeg {
                 *e.lock().unwrap() = output::list_encoders();
+                // Before anyone starts an output: "automatic" needs the answer.
+                crate::hwenc::start_probe();
             }
         });
 

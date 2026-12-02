@@ -496,6 +496,10 @@ pub fn input_combo(ui: &mut egui::Ui, salt: &str, value: &mut Option<u64>, proje
 
 pub fn codec_label(name: &str) -> String {
     match name {
+        crate::hwenc::AUTO => match crate::hwenc::resolved_if_known() {
+            Some(found) => t!("widgets.codec_auto", name = crate::hwenc::short_name(&found)).to_string(),
+            None => t!("widgets.codec_auto_checking").to_string(),
+        },
         "libx264" => t!("widgets.codec_h264_cpu").into(),
         "libx265" => t!("widgets.codec_hevc_cpu").into(),
         "libsvtav1" => t!("widgets.codec_av1_cpu").into(),
