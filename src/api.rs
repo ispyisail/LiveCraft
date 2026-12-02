@@ -269,6 +269,11 @@ impl Engine {
         // Read before the project: the window holds this lock while it reads
         // the project, so taking it under `state` could leave both waiting.
         let failure = self.output_failure.lock().unwrap().clone().unwrap_or_default();
+        // The outputs too: the picture loop takes `streamers` and then
+        // `state` when a stream drops (see check_outputs).
+        let recording = self.is_recording();
+        let stream = self.stream_state();
+        let multi = self.is_multi();
         let s = self.state.lock().unwrap();
         let p = &s.project;
         let number =
@@ -335,12 +340,12 @@ impl Engine {
         x.push_str("</transitions>");
         let flag = |b: bool| if b { "True" } else { "False" };
         x.push_str(&format!(
-            "<recording>{}</recording><external>False</external><streaming>{}</streaming>\
+            "<recording>{}</recording><external>False</external>{}\
              <playList>{}</playList><multiCorder>{}</multiCorder>",
-            flag(self.is_recording()),
-            self.stream_state().xml(),
+            flag(recording),
+            stream.xml(),
             flag(s.playlist_on),
-            flag(self.is_multi()),
+            flag(multi),
         ));
         x.push_str(&format!("<stats lateTicks=\"{}\"/>", self.stats.late_ticks.load(Ordering::Relaxed)));
         x.push_str(&outputs_xml(&outputs));
