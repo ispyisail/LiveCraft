@@ -79,8 +79,8 @@ Vulkan or Metal, not a software emulation) the card does the work; otherwise, or
 error, the processor does, and Settings, Format says which. Each new source frame is uploaded once.
 Only pictures needed in memory come back: the output, for the encoders and the window, is sent back
 while the preview is composed, and is collected before the outputs need it. Recordings and streams that
-take NV12 get it made on the card: a third of the bytes come back, and ffmpeg has nothing to convert. Blurs and sharpening stay
-on the processor. Both sides do the same arithmetic, and `mixer_gpu_tests.rs` checks that they agree.
+take NV12 get it made on the card: a third of the bytes come back, and ffmpeg has nothing to convert.
+Blurs and sharpening stay on the processor. Both sides do the same arithmetic, and `mixer_gpu_tests.rs` checks that they agree.
 
 ## Doing less
 
