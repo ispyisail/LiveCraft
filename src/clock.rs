@@ -303,8 +303,8 @@ pub struct Drift {
     hurried: bool,
     /// Only for sound sent beside pictures shown as they arrive.
     beside: Option<Beside>,
-    /// Source frames per output frame for a network input played by stream
-    /// time (`take_timed`), and the resampler that plays it at that speed.
+    /// Source frames per output frame the last block is played at, and the
+    /// resampler that plays it at that speed (`play_timed`).
     speed: f64,
     smooth: Smooth,
 }
@@ -589,18 +589,12 @@ impl Drift {
                 self.restart_window(SPARE_TARGET);
                 Take { discard: b as usize, frames: block, silence: 0 }
             }
-            Some(b) if b >= -SPARE_TARGET => {
-                let take = self.take((b + SPARE_TARGET) as usize + block, block, false);
-                if take.silence == 0 {
-                    self.speed = 1.0 + self.adjust / block as f64;
-                }
-                take
-            }
+            Some(b) if b >= -SPARE_TARGET => self.take((b + SPARE_TARGET) as usize + block, block, false),
             _ => Take { discard: 0, frames: 0, silence: block },
         }
     }
 
-    /// Makes the block `take_timed` just decided on in `out`: old sound is the
+    /// Makes the block `take` or `take_timed` just decided on in `out`: old sound is the
     /// caller's to throw away first, then silence, then the rest played at the
     /// speed learnt, whole or fractions of a frame more or less than a block
     /// being taken, through `pull`.
@@ -621,6 +615,7 @@ impl Drift {
     pub fn take(&mut self, queued: usize, block: usize, held: bool) -> Take {
         let mut spare = queued as i64 - block as i64;
         let mut take = Take { discard: 0, frames: block, silence: 0 };
+        self.speed = 1.0;
         let hurried = std::mem::take(&mut self.hurried);
         if std::mem::take(&mut self.resync) && !held {
             // The device's clock did not change: its speed is kept.
@@ -675,6 +670,9 @@ impl Drift {
             }
         }
         if take.silence == 0 {
+            // Played at this speed (`play_timed`); the whole frames taken
+            // are what `Take` says, which is what the ring is accounted by.
+            self.speed = 1.0 + self.adjust / block as f64;
             self.owed += self.adjust;
             let step = self.owed.trunc();
             self.owed -= step;

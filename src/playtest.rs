@@ -1346,6 +1346,66 @@ mod timing {
         assert!(bad.is_empty(), "THD+N of the median half second above -40 dB: {bad:?}");
     }
 
+    /// A live input whose device or sender clock is `ppm` fast, a 1 kHz tone
+    /// delivered to its ring in 10 ms lumps and played by the sound loop's
+    /// path for such inputs (`Drift::take`), in simulated time: 60 s to
+    /// settle, then 30 s measured. With `whole_frames` the speed is made as
+    /// whole frames taken now and then and stretched over a block (`fill`,
+    /// as it was); without, `play_timed`. Returns THD+N of the whole
+    /// recording, in dB, and the blocks that cut or held sound.
+    pub fn live_tone(ppm: f64, whole_frames: bool) -> (f64, usize) {
+        use crate::sources::{AUDIO_RATE, Ring};
+        let ring = Ring::new(2.5);
+        let mut drift = Drift::default();
+        let (mut raw, mut out) = (vec![0f32; 2 * FRAMES + 2], vec![0f32; 2 * FRAMES]);
+        let (mut sent, mut made) = (0f64, 0usize);
+        let (mut heard, mut dropouts) = (Vec::new(), 0);
+        for block in 0..50 * 90 {
+            for _ in 0..2 {
+                // 10 ms of the device's time is 480 frames of its own.
+                sent += AUDIO_RATE as f64 / 100.0 * (1.0 + ppm * 1e-6);
+                let lump: Vec<f32> = (made..sent as usize)
+                    .flat_map(|n| {
+                        let v =
+                            0.1 * (2.0 * std::f64::consts::PI * 1000.0 * n as f64 / AUDIO_RATE as f64).sin();
+                        [v as f32; 2]
+                    })
+                    .collect();
+                made = sent as usize;
+                ring.push(&lump);
+            }
+            let take = drift.take(ring.queued(), FRAMES, false);
+            if whole_frames {
+                fill(&ring, &take, &mut raw, &mut out);
+            } else {
+                ring.discard(take.discard);
+                drift.play_timed(&take, &mut out, &mut |b| ring.pull(b));
+            }
+            if block >= 50 * 60 {
+                dropouts += usize::from(take.discard > 0 || take.silence > 0);
+                heard.extend(out.as_chunks::<2>().0.iter().map(|p| p[0]));
+            }
+        }
+        let (whole, _, _) = thd_n(&heard, AUDIO_RATE as f64, 1000.0);
+        (whole, dropouts)
+    }
+
+    /// An input on a clock a little off (a microphone, NDI, a capture card)
+    /// keeps its tone clean: the speed it needs is played as a speed, not as
+    /// a frame short or long every so often.
+    #[test]
+    fn a_live_input_on_a_clock_a_little_off_plays_its_tone_cleanly() {
+        for ppm in [-300.0, 300.0, 900.0] {
+            let (before, _) = live_tone(ppm, true);
+            let (after, dropouts) = live_tone(ppm, false);
+            println!(
+                "{ppm:+} ppm: THD+N {before:.1} dB with whole frames, {after:.1} dB now, {dropouts} cut or held"
+            );
+            assert!(after < -40.0, "{ppm} ppm: {after:.1} dB");
+            assert_eq!(dropouts, 0, "{ppm} ppm");
+        }
+    }
+
     fn seconds(name: &str, default: u64) -> u64 {
         std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     }
