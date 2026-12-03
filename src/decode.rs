@@ -4,9 +4,17 @@
 //! HEVC file to 1080p kept 1.5 to 2.8 cores busy in software and 0.6 to 0.75
 //! with D3D11. At 1080p the card saved at most a quarter of a core but made
 //! every start and seek 0.2 to 1.5 s slower, which an operator feels on each
-//! cue. So files go to the card only above 1080p60's worth of pixels; a file
-//! not yet measured starts in software while ffprobe is asked on the side. A
+//! cue. So files go to the card above 1080p60's worth of pixels; a file not
+//! yet measured starts in software while ffprobe is asked on the side. A
 //! network stream is opened once and not seeked, so it always goes to the card.
+//!
+//! What a 1080p file costs in software depends mostly on its bitrate. On a
+//! Quadro P2200, decoding and piping a busy 1080p25 H.264 file as NV12 kept
+//! 0.71 to 0.82 cores busy in software up to 15 Mbit/s and 0.52 to 0.58 with
+//! D3D11, while each start and seek took 0.3 to 0.4 s longer on the card. At
+//! 20 Mbit/s it was 1.08 against 0.64 cores, at 35 Mbit/s 1.32 against 0.53
+//! (eight such files at once: 7.4 cores against 3.8). So a file of
+//! `CARD_BITRATE` or more goes to the card whatever its size.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -107,6 +115,11 @@ pub const CARD: Option<Hardware> = None;
 /// The most pixels per second still decoded by the processor: 1080p60.
 const SOFTWARE_LIMIT: u64 = 1920 * 1080 * 60;
 
+/// The least video bitrate, in bits per second, sent to the card whatever the
+/// picture's size: below it the card saved about a fifth of a core per file
+/// but cost every cue 0.3 to 0.4 s.
+const CARD_BITRATE: u64 = 20_000_000;
+
 /// Codecs D3D11 decodes; anything else would only pay for opening the card.
 const CARD_CODECS: [&str; 7] = ["h264", "hevc", "vp9", "av1", "mpeg2video", "vc1", "wmv3"];
 
@@ -119,19 +132,26 @@ struct Picture {
     fps: f64,
     /// Missing when the line did not ask for it.
     pix_fmt: Option<String>,
+    /// Bits per second of the video, or of the whole file where the container
+    /// does not say (Matroska); `None` when neither is known.
+    bit_rate: Option<u64>,
 }
 
 impl Picture {
-    /// Reads ffprobe's `codec_name,width,height,pix_fmt,avg_frame_rate` line,
-    /// the pixel format being optional.
+    /// Reads ffprobe's `codec_name,width,height,pix_fmt,avg_frame_rate,bit_rate`
+    /// line, the pixel format and the bitrate being optional.
     fn parse(line: &str) -> Option<Self> {
         let mut f = line.trim().split(',');
         let codec = f.next()?.to_string();
         let width = f.next()?.parse().ok()?;
         let height = f.next()?.parse().ok()?;
-        let (pix_fmt, rate) = match (f.next()?, f.next()) {
-            (rate, None) => (None, rate),
-            (pix, Some(rate)) => (Some(pix.to_string()), rate),
+        let rest: Vec<&str> = f.collect();
+        let (pix_fmt, rate, bit_rate) = match rest[..] {
+            [rate] => (None, rate, None),
+            [pix, rate] => (Some(pix.to_string()), rate, None),
+            // "N/A" where the container does not say.
+            [pix, rate, bits] => (Some(pix.to_string()), rate, bits.parse().ok()),
+            _ => return None,
         };
         let fps = match rate.split_once('/') {
             Some((n, d)) => {
@@ -141,7 +161,7 @@ impl Picture {
         };
         // Some containers do not say; the common rate is the fair guess.
         let fps = if fps > 0.0 { fps } else { 30.0 };
-        Some(Self { codec, width, height, fps, pix_fmt })
+        Some(Self { codec, width, height, fps, pix_fmt, bit_rate })
     }
 
     fn look(&self) -> Option<Look> {
@@ -151,7 +171,8 @@ impl Picture {
 
     fn worth_the_card(&self) -> bool {
         CARD_CODECS.contains(&self.codec.as_str())
-            && (self.width * self.height) as f64 * self.fps > SOFTWARE_LIMIT as f64 + 1.0
+            && ((self.width * self.height) as f64 * self.fps > SOFTWARE_LIMIT as f64 + 1.0
+                || self.bit_rate.is_some_and(|b| b >= CARD_BITRATE))
     }
 }
 
@@ -189,10 +210,24 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Duration) -> Option<String> {
 fn probe(path: &str) -> Result<Option<Picture>, ()> {
     let mut cmd = Command::new(crate::ffmpeg::program("ffprobe"));
     cmd.args(["-v", "error", "-select_streams", "v:0"])
-        .args(["-show_entries", "stream=codec_name,width,height,pix_fmt,avg_frame_rate", "-of", "csv=p=0"])
+        .args([
+            "-show_entries",
+            "stream=codec_name,width,height,pix_fmt,avg_frame_rate,bit_rate:format=bit_rate",
+        ])
+        .args(["-of", "csv=p=0"])
         .arg(path);
     let text = run_limited(cmd, PROBE_LIMIT).ok_or(())?;
-    Ok(text.lines().find_map(Picture::parse))
+    Ok(read_probe(&text))
+}
+
+/// The picture of ffprobe's answer: the stream's line, then the whole file's
+/// bitrate alone on a line, used where the stream gives none.
+fn read_probe(text: &str) -> Option<Picture> {
+    let mut picture = text.lines().find_map(Picture::parse)?;
+    if picture.bit_rate.is_none() {
+        picture.bit_rate = text.lines().find_map(|l| l.trim().parse().ok());
+    }
+    Some(picture)
 }
 
 type Stamp = Option<(SystemTime, u64)>;
@@ -352,5 +387,55 @@ mod tests {
         assert!(!at("h264,1920,1080,30/1"));
         assert!(!at("h264,1280,720,60/1"));
         assert!(!at("prores,3840,2160,25/1"), "the card cannot decode it");
+        assert!(at("h264,1920,1080,yuv420p,25/1,20000000"), "a heavy 1080p file is worth it");
+        assert!(at("h264,1280,720,yuv420p,50/1,35000000"));
+        assert!(!at("h264,1920,1080,yuv420p,25/1,15000000"), "a light one starts faster in software");
+        assert!(!at("h264,1920,1080,yuv420p,25/1,N/A"), "nothing known of its bitrate");
+        assert!(!at("prores,1920,1080,yuv422p10le,25/1,180000000"), "the card cannot decode it");
+    }
+
+    #[test]
+    fn a_file_whose_stream_gives_no_bitrate_is_judged_by_the_whole_file() {
+        let mkv = read_probe("h264,1920,1080,yuv420p,25/1,N/A\r\n20753090\r\n").unwrap();
+        assert_eq!(mkv.bit_rate, Some(20_753_090));
+        assert!(mkv.worth_the_card());
+        let mp4 = read_probe("h264,1920,1080,yuv420p,25/1,8100881\n8176680\n").unwrap();
+        assert_eq!(mp4.bit_rate, Some(8_100_881), "the video's own bitrate comes first");
+        assert!(!mp4.worth_the_card());
+        assert_eq!(read_probe("8176680\n"), None, "no picture");
+    }
+
+    /// What ffprobe says of real files, light and heavy, in MP4 and Matroska.
+    #[test]
+    fn ffprobe_tells_a_heavy_file_from_a_light_one() {
+        if crate::ffmpeg::located().is_none() {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("livecraft-bitrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, mbits: u32| {
+            let path = dir.join(name).to_string_lossy().into_owned();
+            let rate = format!("{mbits}M");
+            let made = crate::sources::ffmpeg()
+                .args(["-y", "-v", "error", "-f", "lavfi"])
+                .args(["-i", "testsrc2=size=1920x1080:rate=25:duration=2,noise=alls=25:allf=t"])
+                .args(["-c:v", "libx264", "-preset", "ultrafast", "-b:v", &rate, "-maxrate", &rate])
+                .args(["-bufsize", &rate, "-pix_fmt", "yuv420p"])
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(made.success());
+            probe(&path).unwrap().unwrap()
+        };
+        let light = make("light.mp4", 6);
+        let heavy = make("heavy.mkv", 30);
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("light {:?}, heavy {:?}", light.bit_rate, heavy.bit_rate);
+        assert!(!light.worth_the_card(), "{light:?}");
+        assert!(heavy.worth_the_card(), "{heavy:?}");
     }
 }
