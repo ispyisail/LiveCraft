@@ -24,6 +24,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_DEPTH: u8 = 3;
+/// What a tick may spend on input cards, besides the one it always makes.
+const THUMB_BUDGET: Duration = Duration::from_millis(2);
 
 enum Base {
     One(Option<u64>),
@@ -169,6 +171,10 @@ struct Mixer {
     preview_sig: u64,
     route_sig: [u64; ROUTES],
     thumb_sig: HashMap<u64, u64>,
+    /// Where the round of input cards stopped, and how many of the round are
+    /// still to do: see `update_thumbs`.
+    thumb_next: usize,
+    thumb_left: usize,
     completions: HashMap<u64, u64>,
     positions: HashMap<u64, u64>,
     /// What each Video Delay keeps of its source, by input.
@@ -917,9 +923,7 @@ impl Engine {
             self.feed_outputs(&mut m, &c, pace.stamp());
             self.finish_ended();
             self.check_reconnects();
-            if refresh_all {
-                self.update_thumbs(&mut m, &c);
-            }
+            self.update_thumbs(&mut m, &c, refresh_all, THUMB_BUDGET);
             tick_n = tick_n.wrapping_add(1);
             ticks += 1;
             if window.elapsed() >= Duration::from_secs(1) {
@@ -1264,13 +1268,29 @@ impl Engine {
         }
     }
 
-    fn update_thumbs(&self, m: &mut Mixer, c: &Ctx) {
+    /// Brings the input cards up to date, a few at a time. Each is a pass
+    /// over a picture of the input, a few milliseconds at 1080p, so doing all
+    /// of them on one tick made that tick late once enough inputs played: a
+    /// round starts six times a second and goes on over the ticks after it,
+    /// each spending at most `budget` (one card at least).
+    fn update_thumbs(&self, m: &mut Mixer, c: &Ctx, new_round: bool, budget: Duration) {
+        let order = &c.plan.snap.order;
+        if new_round {
+            m.thumb_left = order.len();
+        }
+        let start = Instant::now();
         let mut any = false;
-        for &id in &c.plan.snap.order {
+        let mut first = true;
+        while m.thumb_left > 0 && !order.is_empty() && (first || start.elapsed() < budget) {
+            m.thumb_left -= 1;
+            // Where the last round stopped, so every card gets its turn.
+            let id = order[m.thumb_next % order.len()];
+            m.thumb_next = (m.thumb_next + 1) % order.len();
             let sig = sig(id, c, 0);
             if m.thumb_sig.get(&id) == Some(&sig) {
                 continue;
             }
+            first = false;
             // Keeps the output's shape, wide or vertical.
             let (w, h) = (c.plan.snap.w, c.plan.snap.h);
             let th = (THUMB_W * h / w.max(1)).clamp(1, THUMB_H);
@@ -1668,5 +1688,51 @@ mod tests {
         let largest = widths.windows(2).map(|w| w[1] - w[0]).max().unwrap();
         let (first, last) = (widths[1] - widths[0], widths[20] - widths[19]);
         assert!(first <= 2 && last <= 2 && largest >= 4, "starts and stops gently: {widths:?}");
+    }
+
+    /// Eight playing 1080p inputs made one tick in four late, as every card
+    /// was redone on it: a round of cards now goes on over several ticks, and
+    /// a tick that has spent its budget makes one card, not eight.
+    #[test]
+    fn a_round_of_input_cards_is_spread_over_ticks() {
+        let mut p = Project::blank();
+        (p.out_w, p.out_h, p.fps) = (1920, 1080, 25);
+        p.inputs = (1..=8).map(|n| Input::new(n, "Caméra", Kind::Bars)).collect();
+        let engine = Engine::start(p);
+        // Only this test draws the cards: the engine's own loop is stopped.
+        engine.quit.store(true, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(300));
+        let rts: HashMap<u64, Arc<InputRt>> = (1..=8).map(|id| (id, engine.rt(id).unwrap())).collect();
+        let cards = || engine.thumb_clock.load(Ordering::Relaxed);
+        let mut m = Mixer::default();
+        let mut round = |new_picture: bool, restart: bool, ticks: usize| -> Vec<u64> {
+            if new_picture {
+                rts.values().for_each(|rt| {
+                    rt.publish_nv12(Nv12::new(1920, 1080));
+                });
+            }
+            let plan = engine.state.lock().unwrap().plan(Instant::now(), Vec::new());
+            let c = Ctx { plan: &plan, rts: &rts };
+            (0..ticks)
+                .map(|n| {
+                    let before = cards();
+                    let t0 = Instant::now();
+                    engine.update_thumbs(&mut m, &c, restart && n == 0, Duration::ZERO);
+                    println!("tick {n}: {} cards in {:?}", cards() - before, t0.elapsed());
+                    cards() - before
+                })
+                .collect()
+        };
+        let first = round(true, true, 12);
+        assert!(first.iter().all(|&n| n <= 1), "no tick makes more than one card: {first:?}");
+        assert_eq!(first.iter().sum::<u64>(), 8, "every input's card is made in the round: {first:?}");
+        assert_eq!(engine.thumbs.lock().unwrap().len(), 8);
+        // Nothing moved: a new round has nothing to make.
+        assert_eq!(round(false, true, 12).iter().sum::<u64>(), 0);
+        // A round left unfinished goes on where it stopped, and starts again.
+        let part = round(true, true, 3);
+        assert_eq!(part, [1, 1, 1]);
+        let next = round(false, false, 12);
+        assert_eq!(next.iter().sum::<u64>(), 5, "the rest of the pictures, none made twice: {next:?}");
     }
 }
