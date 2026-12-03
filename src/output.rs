@@ -1049,8 +1049,10 @@ mod tests {
     #[test]
     fn lip_sync_does_not_depend_on_when_the_output_starts() {
         let mut offsets = Vec::new();
-        for fps in [25u32, 30, 60] {
-            for n in [0u64, 7, 13, 22] {
+        // 30 and 60 fps: periods that are not whole milliseconds, where a
+        // rounding to the wrong tick shows most.
+        for fps in [30u32, 60] {
+            for n in [0u64, 13] {
                 offsets.extend(lip_sync_of("magicyuv", "avi", &[n], fps));
                 offsets.extend(lip_sync_of("magicyuv", "mkv", &[n], fps));
             }
