@@ -267,6 +267,10 @@ const GAIN_I: f64 = PULL * PULL / 4.0 / WINDOW as f64;
 /// `SPARE_CUT` now and then, a slower one runs dry and gets its margin back
 /// as a moment of silence. Real devices are within a few hundred ppm.
 const MOST_ADJUST: f64 = 1.0;
+/// As `MOST_ADJUST` for a network input played by stream time, which plays at
+/// its speed without steps (`Smooth`) and whose senders are further off: 3/960,
+/// about 3100 ppm.
+const MOST_ADJUST_SMOOTH: f64 = 3.0;
 
 /// What to take from a live input's ring for one block.
 #[derive(Debug, PartialEq)]
@@ -303,6 +307,12 @@ pub struct Drift {
     hurried: bool,
     /// Only for sound sent beside pictures shown as they arrive.
     beside: Option<Beside>,
+    /// Source frames per output frame the last block is played at, and the
+    /// resampler that plays it at that speed (`play_timed`).
+    speed: f64,
+    smooth: Smooth,
+    /// The most frames more or less than a block `adjust` may take.
+    most: f64,
 }
 
 impl Default for Drift {
@@ -318,7 +328,79 @@ impl Default for Drift {
             resync: false,
             hurried: false,
             beside: None,
+            speed: 1.0,
+            smooth: Smooth::default(),
+            most: MOST_ADJUST,
         }
+    }
+}
+
+/// Plays sound from a source whose speed against ours is not exactly one, at
+/// the speed it has: a resampler whose read position moves a fraction of a
+/// frame more or less than one per output frame, through a cubic
+/// interpolation, and carries on from block to block. Taking a whole frame
+/// more or less now and then instead, as `Drift::take` says, is a change of
+/// speed by a thousandth for one block: a tone then wobbles in phase each
+/// time, which measures as distortion (-29 dB for a 1 kHz tone from a sender
+/// 1000 ppm fast) where a steady speed measures as none.
+#[derive(Default)]
+struct Smooth {
+    /// Source frames: one before the read position, the ones after it.
+    buf: Vec<[f32; 2]>,
+    /// Where the next output frame reads, in `buf`; 1.0 once begun.
+    pos: f64,
+    begun: bool,
+}
+
+impl Smooth {
+    /// Forget what was played: the next frame is the next one pulled.
+    fn reset(&mut self) {
+        self.begun = false;
+        self.buf.clear();
+    }
+
+    /// Fills `out` (stereo) reading `speed` source frames per output frame,
+    /// calling `pull` for the source frames it needs, in whole stereo samples.
+    fn render(&mut self, speed: f64, out: &mut [f32], pull: &mut dyn FnMut(&mut [f32])) {
+        let n = out.len() / 2;
+        if n == 0 {
+            return;
+        }
+        let speed = speed.clamp(0.5, 2.0);
+        // The last frame read, and the one after it that the cubic needs.
+        let last = if self.begun { self.pos } else { 1.0 } + (n - 1) as f64 * speed;
+        let need = last.floor() as usize + 3;
+        let have = if self.begun { self.buf.len() } else { 1 };
+        let mut fresh = vec![0f32; need.saturating_sub(have) * 2];
+        pull(&mut fresh);
+        let fresh = fresh.as_chunks::<2>().0.iter().copied();
+        if self.begun {
+            self.buf.extend(fresh);
+        } else {
+            // No history yet: the first frame stands in for the one before it.
+            self.buf.clear();
+            self.buf.extend(fresh);
+            if let Some(&first) = self.buf.first() {
+                self.buf.insert(0, first);
+            }
+            (self.begun, self.pos) = (true, 1.0);
+        }
+        for (j, pair) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let x = self.pos + j as f64 * speed;
+            let (i, t) = (x.floor() as usize, (x - x.floor()) as f32);
+            for (c, v) in pair.iter_mut().enumerate() {
+                let y = |k: usize| self.buf.get(k).map_or(0.0, |f| f[c]);
+                let (y0, y1, y2, y3) = (y(i - 1), y(i), y(i + 1), y(i + 2));
+                let a = 1.5 * (y1 - y2) + 0.5 * (y3 - y0);
+                let b = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+                let c = 0.5 * (y2 - y0);
+                *v = ((a * t + b) * t + c) * t + y1;
+            }
+        }
+        self.pos += n as f64 * speed;
+        let gone = (self.pos.floor() as usize - 1).min(self.buf.len());
+        self.buf.drain(..gone);
+        self.pos -= gone as f64;
     }
 }
 
@@ -508,14 +590,44 @@ impl Drift {
     /// the position: it is held, as silence. Far behind it, as at the start,
     /// it is skipped to it at once.
     pub fn take_timed(&mut self, behind: Option<i64>, block: usize) -> Take {
+        self.speed = 1.0;
+        self.most = MOST_ADJUST_SMOOTH;
         match behind {
             Some(b) if b > SPARE_CUT => {
                 self.restart_window(SPARE_TARGET);
                 Take { discard: b as usize, frames: block, silence: 0 }
             }
-            Some(b) if b >= -SPARE_TARGET => self.take((b + SPARE_TARGET) as usize + block, block, false),
+            Some(b) if b >= -SPARE_TARGET => {
+                // The position moves smoothly, so the distance to it is no
+                // burst to ride out: the latest window says where the sound is,
+                // not the least of the last ten seconds, which kept a step in
+                // the position (a skip) out of sight for ten seconds.
+                let old = self.lows.len().saturating_sub(1);
+                self.lows.drain(..old);
+                self.take((b + SPARE_TARGET) as usize + block, block, false)
+            }
             _ => Take { discard: 0, frames: 0, silence: block },
         }
+    }
+
+    /// The speed the last block was played at, for a trace in a measuring test.
+    #[cfg(test)]
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    /// Makes the block `take` or `take_timed` just decided on in `out`: old sound is the
+    /// caller's to throw away first, then silence, then the rest played at the
+    /// speed learnt, whole or fractions of a frame more or less than a block
+    /// being taken, through `pull`.
+    pub fn play_timed(&mut self, take: &Take, out: &mut [f32], pull: &mut dyn FnMut(&mut [f32])) {
+        if take.discard > 0 || take.silence > 0 || take.frames == 0 {
+            self.smooth.reset();
+        }
+        let (quiet, rest) = out.split_at_mut((take.silence * 2).min(out.len()));
+        quiet.fill(0.0);
+        let speed = if take.silence > 0 { 1.0 } else { self.speed };
+        self.smooth.render(speed, rest, pull);
     }
 
     /// `queued` is what the input's ring holds before taking a block of
@@ -525,6 +637,7 @@ impl Drift {
     pub fn take(&mut self, queued: usize, block: usize, held: bool) -> Take {
         let mut spare = queued as i64 - block as i64;
         let mut take = Take { discard: 0, frames: block, silence: 0 };
+        self.speed = 1.0;
         let hurried = std::mem::take(&mut self.hurried);
         if std::mem::take(&mut self.resync) && !held {
             // The device's clock did not change: its speed is kept.
@@ -574,11 +687,15 @@ impl Drift {
                     self.lows.remove(0);
                 }
                 let off = (self.lows.iter().min().copied().unwrap_or(low) - SPARE_TARGET) as f64;
-                self.rate = (self.rate + GAIN_I * off).clamp(-MOST_ADJUST, MOST_ADJUST);
-                self.adjust = (self.rate + GAIN_P * off).clamp(-MOST_ADJUST, MOST_ADJUST);
+                let most = self.most;
+                self.rate = (self.rate + GAIN_I * off).clamp(-most, most);
+                self.adjust = (self.rate + GAIN_P * off).clamp(-most, most);
             }
         }
         if take.silence == 0 {
+            // Played at this speed (`play_timed`); the whole frames taken
+            // are what `Take` says, which is what the ring is accounted by.
+            self.speed = 1.0 + self.adjust / block as f64;
             self.owed += self.adjust;
             let step = self.owed.trunc();
             self.owed -= step;
@@ -1375,6 +1492,73 @@ mod tests {
     /// The speed moves a few dozen ppm at a time, never a frame per block for
     /// a whole second: a microphone 300 ppm fast, delivering 10 ms at a time,
     /// is followed within a minute and then kept to the margin.
+    /// A stereo tone of `hz` as the source frames `0..frames`.
+    fn tone_source(frames: usize, hz: f64) -> Vec<f32> {
+        (0..frames * 2)
+            .map(|i| {
+                (0.1 * (2.0 * std::f64::consts::PI * hz * (i / 2) as f64 / AUDIO_RATE as f64).sin()) as f32
+            })
+            .collect()
+    }
+
+    /// Plays `blocks` blocks of `source` at the speeds `speed` gives for each.
+    fn play_blocks(source: &[f32], blocks: usize, speed: impl Fn(usize) -> f64) -> (Vec<f32>, Vec<f64>) {
+        let (mut at, mut smooth) = (0usize, Smooth::default());
+        let (mut heard, mut places) = (Vec::new(), Vec::new());
+        let mut place = 0.0;
+        for b in 0..blocks {
+            let mut out = vec![0f32; 2 * BLOCK];
+            let s = speed(b);
+            smooth.render(s, &mut out, &mut |dst| {
+                let n = dst.len().min(source.len() - at);
+                dst[..n].copy_from_slice(&source[at..at + n]);
+                at += n;
+            });
+            heard.extend(out.as_chunks::<2>().0.iter().map(|p| p[0]));
+            places.extend((0..BLOCK).map(|j| place + j as f64 * s));
+            place += BLOCK as f64 * s;
+        }
+        (heard, places)
+    }
+
+    #[test]
+    fn smooth_plays_a_source_at_its_own_speed_without_steps() {
+        // A tone from a sender 1000 ppm fast, played a block at a time: each
+        // output frame is the tone where it should be, all through, as the
+        // read position carries on from one block to the next.
+        let source = tone_source(60 * BLOCK, 1000.0);
+        for speed in [1.0, 1.001, 0.999, 1.0004] {
+            let (heard, places) = play_blocks(&source, 50, |_| speed);
+            let worst = heard
+                .iter()
+                .zip(&places)
+                .skip(4)
+                .map(|(h, x)| {
+                    let want = 0.1 * (2.0 * std::f64::consts::PI * 1000.0 * x / AUDIO_RATE as f64).sin();
+                    (*h as f64 - want).abs()
+                })
+                .fold(0f64, f64::max);
+            // Under -74 dB of a tone at -20 dBFS.
+            assert!(worst < 2e-5, "speed {speed}: off by {worst}");
+        }
+    }
+
+    #[test]
+    fn smooth_changing_speed_between_blocks_stays_continuous() {
+        let source = tone_source(60 * BLOCK, 1000.0);
+        let (heard, _) = play_blocks(&source, 50, |b| 1.0 + 0.001 * (b % 2) as f64);
+        // The tone moves 0.131 rad a frame at most: a step in the sound is a gap.
+        let step = heard.windows(2).skip(4).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+        assert!(step < 0.0135, "largest step {step}");
+    }
+
+    #[test]
+    fn smooth_starts_with_the_first_frame_pulled_and_passes_it_unchanged() {
+        let source: Vec<f32> = (0..2 * 3 * BLOCK).map(|i| (i / 2) as f32 * 1e-3).collect();
+        let (heard, _) = play_blocks(&source, 2, |_| 1.0);
+        assert!((0..2 * BLOCK).all(|j| (heard[j] - j as f32 * 1e-3).abs() < 1e-6), "{:?}", &heard[..4]);
+    }
+
     #[test]
     fn a_fast_device_is_followed_without_swinging() {
         let per_block = AUDIO_RATE as f64 * 1.0003 / 50.0;

@@ -1116,8 +1116,9 @@ mod tests {
 #[cfg(test)]
 mod timing {
     use super::*;
-    use crate::audio::{FRAMES, fill, timed_take};
+    use crate::audio::{FRAMES, fill, timed_fill};
     use crate::clock::Drift;
+    use crate::playout;
 
     /// A live SRT stream whose picture goes white and whose sound beeps at
     /// the same moment, for 0.2 s every 2 s.
@@ -1166,7 +1167,7 @@ mod timing {
     }
 
     /// Runs one input for `warm` then `seconds`, the ring pulled every 20 ms
-    /// through the path the sound loop takes for the input (`timed_take` for a live
+    /// through the path the sound loop takes for the input (`timed_fill` for a live
     /// network input).
     pub fn measure(buffer_ms: u32, warm: u64, seconds: u64) -> Result<Measured, String> {
         let port = free_udp_port()?;
@@ -1210,14 +1211,19 @@ mod timing {
             }
             if now >= next {
                 next += tick;
+                let late = now.saturating_duration_since(next - tick).as_secs_f64();
                 blocks += 1;
                 let queued = ring.queued();
                 if queued > 0 && first_sound.is_none() {
                     first_sound = Some(blocks);
                 }
                 let take = match &rt.playout {
-                    Some(po) => timed_take(po, &ring, &mut drift),
-                    None => drift.take(queued, FRAMES, false),
+                    Some(po) => timed_fill(po, &ring, &mut drift, late, &mut out),
+                    None => {
+                        let take = drift.take(queued, FRAMES, false);
+                        fill(&ring, &take, &mut raw, &mut out);
+                        take
+                    }
                 };
                 if take.discard > 0 {
                     cut_at.push(at);
@@ -1232,7 +1238,6 @@ mod timing {
                         println!("  t {at:.0} s: L {:.3} pictures queued {}", po.latency(), po.queued());
                     }
                 }
-                fill(&ring, &take, &mut raw, &mut out);
                 let loud_now = out.iter().any(|v| v.abs() > 0.1);
                 if loud_now && !loud {
                     beeps.push(at);
@@ -1284,6 +1289,299 @@ mod timing {
             cuts: cut_at.iter().filter(|a| **a > measured_from).count(),
             silences: quiet_at.iter().filter(|a| **a > measured_from).count(),
         })
+    }
+
+    /// A live SRT stream of a 1 kHz tone at -20 dBFS over a small picture,
+    /// delivered `ppm` parts per million faster than real time, as a sender
+    /// whose clock runs fast does (`-readrate`).
+    fn srt_tone_sender(port: u16, ppm: i64) -> Result<Child, String> {
+        let rate = format!("{:.6}", 1.0 + ppm as f64 / 1e6);
+        ffmpeg()
+            .args([
+                "-readrate",
+                &rate,
+                "-readrate_initial_burst",
+                "0",
+                "-readrate_catchup",
+                &rate,
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30",
+            ])
+            .args([
+                "-readrate",
+                &rate,
+                "-readrate_initial_burst",
+                "0",
+                "-readrate_catchup",
+                &rate,
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=1000:sample_rate=48000",
+            ])
+            .args(["-af", "volume=0.8,pan=stereo|c0=c0|c1=c0"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "15"])
+            .args(["-c:a", "aac", "-b:a", "256k", "-f", "mpegts"])
+            .arg(format!("srt://127.0.0.1:{port}?mode=listener"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Residual power over total power, in dB, of a tone of unknown, slowly
+    /// moving frequency near `near` Hz: the best sine (found by a search of its
+    /// frequency, with its level and phase fitted) is taken out of each
+    /// half second and what is left is measured against what was there.
+    /// Returns the whole, the median half second and the worst one: a dropout
+    /// spoils the whole and one half second, not the median.
+    pub fn thd_n(samples: &[f32], rate: f64, near: f64) -> (f64, f64, f64) {
+        let seg = (rate / 2.0) as usize;
+        let (mut all_res, mut all_tot, mut worst) = (0f64, 0f64, f64::MIN);
+        let mut each = Vec::new();
+        for part in samples.chunks_exact(seg) {
+            let mean = part.iter().map(|v| *v as f64).sum::<f64>() / seg as f64;
+            let x: Vec<f64> = part.iter().map(|v| *v as f64 - mean).collect();
+            let total: f64 = x.iter().map(|v| v * v).sum();
+            let residual = |f: f64| {
+                let w = 2.0 * std::f64::consts::PI * f / rate;
+                let (mut cc, mut ss, mut cs, mut xc, mut xs) = (0f64, 0f64, 0f64, 0f64, 0f64);
+                for (n, v) in x.iter().enumerate() {
+                    let (s, c) = (w * n as f64).sin_cos();
+                    cc += c * c;
+                    ss += s * s;
+                    cs += c * s;
+                    xc += v * c;
+                    xs += v * s;
+                }
+                let det = cc * ss - cs * cs;
+                let (a, b) = ((xc * ss - xs * cs) / det, (xs * cc - xc * cs) / det);
+                total - (a * xc + b * xs)
+            };
+            let (mut lo, mut hi) = (near - 8.0, near + 8.0);
+            for _ in 0..40 {
+                let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+                if residual(m1) < residual(m2) { hi = m2 } else { lo = m1 }
+            }
+            let res = residual((lo + hi) / 2.0).max(0.0);
+            all_res += res;
+            all_tot += total;
+            each.push(10.0 * (res / total).log10());
+            worst = worst.max(each[each.len() - 1]);
+        }
+        each.sort_by(f64::total_cmp);
+        (10.0 * (all_res / all_tot).log10(), each[each.len() / 2], worst)
+    }
+
+    /// A tone sent by a sender `ppm` fast, played as the sound loop plays a
+    /// network input; returns THD+N (whole, median and worst half second) of the left
+    /// channel after `warm` s, over `seconds` s, with how many blocks were
+    /// cut or silent. With `stalls` the loop stops for 150 ms every 7 s and then
+    /// catches up with the blocks it owes, as a busy sound loop does. `LIVECRAFT_THD_WAV` names a file to keep the sound in.
+    pub fn tone(
+        ppm: i64,
+        warm: u64,
+        seconds: u64,
+        stalls: bool,
+    ) -> Result<(f64, f64, f64, usize, usize), String> {
+        let port = free_udp_port()?;
+        let sender = srt_tone_sender(port, ppm)?;
+        sleep(Duration::from_secs(1));
+        let url = format!("srt://127.0.0.1:{port}");
+        let input = Input::new(1, "Réseau", Kind::Network { url, buffer_ms: 0 });
+        let rt = sources::start(&input, 320, 180, 30, false);
+        let ring = rt.audio.clone().ok_or("entrée réseau sans son")?;
+        let mut drift = Drift::default();
+        let (mut raw, mut out) = (vec![0f32; 2 * FRAMES + 2], vec![0f32; 2 * FRAMES]);
+        let tick = Duration::from_millis(20);
+        let (mut next, mut blocks, mut first) = (Instant::now(), 0u64, None::<u64>);
+        let (mut heard, mut cuts, mut silences) = (Vec::<f32>::new(), 0, 0);
+        let tracing = std::env::var_os("LIVECRAFT_THD_VERBOSE").is_some();
+        let mut trace = std::collections::VecDeque::<String>::new();
+        let mut last_p = 0f64;
+        let hard_end = Instant::now() + Duration::from_secs(40 + warm + seconds);
+        while Instant::now() < hard_end {
+            if Instant::now() >= next {
+                next += tick;
+                let late = Instant::now().saturating_duration_since(next - tick).as_secs_f64();
+                blocks += 1;
+                if first.is_none() && ring.queued() > 0 {
+                    first = Some(blocks);
+                }
+                if let Some(po) = rt.playout.as_ref().filter(|_| tracing) {
+                    let mut po = po.lock().unwrap();
+                    let behind = po.behind(playout::clock(), ring.left());
+                    let line = format!(
+                        "t {:.3} speed {:+.0} ppm behind {behind:?} queued {} pushed {} {}",
+                        playout::clock(),
+                        (drift.speed() - 1.0) * 1e6,
+                        ring.queued(),
+                        ring.pushed(),
+                        po.trace(playout::clock())
+                    );
+                    if let Some(p) = po.position() {
+                        if p - last_p > 0.05 && last_p > 0.0 {
+                            println!("  JUMP {:.3} s: {line}", p - last_p);
+                            println!("       before: {}", trace.back().map_or("", |s| s.as_str()));
+                        }
+                        last_p = p;
+                    }
+                    trace.push_back(line);
+                    if trace.len() > 900 {
+                        trace.pop_front();
+                    }
+                }
+                let take = match &rt.playout {
+                    Some(po) => timed_fill(po, &ring, &mut drift, late, &mut out),
+                    None => {
+                        let take = drift.take(ring.queued(), FRAMES, false);
+                        fill(&ring, &take, &mut raw, &mut out);
+                        take
+                    }
+                };
+                if let Some(f) = first.filter(|f| blocks - f >= 50 * warm) {
+                    cuts += usize::from(take.discard > 0);
+                    silences += usize::from(take.silence > 0 || take.frames == 0);
+                    if std::env::var_os("LIVECRAFT_THD_VERBOSE").is_some()
+                        && (take.discard > 0 || take.silence > 0)
+                    {
+                        let l = rt.playout.as_ref().map_or(0.0, |p| p.lock().unwrap().latency());
+                        trace
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| i % 25 == 0 || i + 6 > trace.len())
+                            .for_each(|(_, l)| println!("      {l}"));
+                        println!(
+                            "  block {} (t {:.2} s): {take:?}, L {l:.3} s, queued {}",
+                            blocks - f - 50 * warm,
+                            (blocks - f - 50 * warm) as f64 * 0.02,
+                            ring.queued()
+                        );
+                    }
+                    heard.extend(out.as_chunks::<2>().0.iter().map(|p| p[0]));
+                    if blocks - f >= 50 * (warm + seconds) {
+                        break;
+                    }
+                }
+                if stalls && blocks % 350 == 0 {
+                    sleep(Duration::from_millis(150));
+                }
+            }
+            sleep(Duration::from_millis(2));
+        }
+        rt.shutdown();
+        stop(sender);
+        trace.iter().step_by(50).for_each(|l| println!("      {l}"));
+        if heard.len() < 48_000 * seconds as usize / 2 {
+            return Err(format!("trop peu de son entendu : {} échantillons", heard.len()));
+        }
+        if let Ok(path) = std::env::var("LIVECRAFT_THD_WAV") {
+            let pcm: Vec<u8> = heard.iter().flat_map(|v| ((v * 32767.0) as i16).to_le_bytes()).collect();
+            let mut wav = Vec::from(*b"RIFF");
+            wav.extend((36 + pcm.len() as u32).to_le_bytes());
+            wav.extend(*b"WAVEfmt ");
+            wav.extend([16u32.to_le_bytes().as_slice(), &[1, 0, 1, 0], &48000u32.to_le_bytes()].concat());
+            wav.extend([96000u32.to_le_bytes().as_slice(), &[2, 0, 16, 0]].concat());
+            wav.extend(*b"data");
+            wav.extend((pcm.len() as u32).to_le_bytes());
+            wav.extend(pcm);
+            std::fs::write(path, wav).map_err(|e| e.to_string())?;
+        }
+        let (whole, median, worst) = thd_n(&heard, 48_000.0, 1000.0);
+        Ok((whole, median, worst, cuts, silences))
+    }
+
+    /// `cargo test network_sound_distortion -- --ignored --nocapture`: a
+    /// network input's 1 kHz tone from a sender at 0 and +1000 ppm, two
+    /// minutes each, and at +1000 ppm with the sound loop stalling now and
+    /// then, must keep THD+N of the whole recording under -40 dB (a clean
+    /// path gives about -58 dB), with no block cut or silent after the
+    /// warm-up. The median half second is printed too.
+    /// `LIVECRAFT_TIMING_WARM` and `LIVECRAFT_TIMING_SECONDS` set the warm-up
+    /// and the measure.
+    #[test]
+    #[ignore = "measure: needs FFmpeg, runs for about seven minutes"]
+    fn network_sound_distortion() {
+        let (warm, run) = (seconds("LIVECRAFT_TIMING_WARM", 8), seconds("LIVECRAFT_TIMING_SECONDS", 120));
+        let mut bad = Vec::new();
+        let mut cases = vec![(0, false), (1000, false), (1000, true)];
+        if let Some(only) = std::env::var("LIVECRAFT_THD_ONLY").ok().and_then(|v| v.parse().ok()) {
+            cases = vec![(only, std::env::var_os("LIVECRAFT_THD_STALLS").is_some())];
+        }
+        for (ppm, stalls) in cases {
+            let (whole, median, worst, cuts, silences) = tone(ppm, warm, run, stalls).unwrap();
+            println!(
+                "sender {ppm:+} ppm{}: THD+N {whole:.1} dB over all (median half second {median:.1}, worst {worst:.1}), cut blocks {cuts}, silent blocks {silences}",
+                if stalls { ", loop stalling" } else { "" }
+            );
+            if whole > -40.0 || cuts > 0 || silences > 0 {
+                bad.push(format!("{ppm} ppm, stalls {stalls}: {whole:.1} dB, {cuts} cut, {silences} silent"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// A live input whose device or sender clock is `ppm` fast, a 1 kHz tone
+    /// delivered to its ring in 10 ms lumps and played by the sound loop's
+    /// path for such inputs (`Drift::take`), in simulated time: 60 s to
+    /// settle, then 30 s measured. With `whole_frames` the speed is made as
+    /// whole frames taken now and then and stretched over a block (`fill`,
+    /// as it was); without, `play_timed`. Returns THD+N of the whole
+    /// recording, in dB, and the blocks that cut or held sound.
+    pub fn live_tone(ppm: f64, whole_frames: bool) -> (f64, usize) {
+        use crate::sources::{AUDIO_RATE, Ring};
+        let ring = Ring::new(2.5);
+        let mut drift = Drift::default();
+        let (mut raw, mut out) = (vec![0f32; 2 * FRAMES + 2], vec![0f32; 2 * FRAMES]);
+        let (mut sent, mut made) = (0f64, 0usize);
+        let (mut heard, mut dropouts) = (Vec::new(), 0);
+        for block in 0..50 * 90 {
+            for _ in 0..2 {
+                // 10 ms of the device's time is 480 frames of its own.
+                sent += AUDIO_RATE as f64 / 100.0 * (1.0 + ppm * 1e-6);
+                let lump: Vec<f32> = (made..sent as usize)
+                    .flat_map(|n| {
+                        let v =
+                            0.1 * (2.0 * std::f64::consts::PI * 1000.0 * n as f64 / AUDIO_RATE as f64).sin();
+                        [v as f32; 2]
+                    })
+                    .collect();
+                made = sent as usize;
+                ring.push(&lump);
+            }
+            let take = drift.take(ring.queued(), FRAMES, false);
+            if whole_frames {
+                fill(&ring, &take, &mut raw, &mut out);
+            } else {
+                ring.discard(take.discard);
+                drift.play_timed(&take, &mut out, &mut |b| ring.pull(b));
+            }
+            if block >= 50 * 60 {
+                dropouts += usize::from(take.discard > 0 || take.silence > 0);
+                heard.extend(out.as_chunks::<2>().0.iter().map(|p| p[0]));
+            }
+        }
+        let (whole, _, _) = thd_n(&heard, AUDIO_RATE as f64, 1000.0);
+        (whole, dropouts)
+    }
+
+    /// An input on a clock a little off (a microphone, NDI, a capture card)
+    /// keeps its tone clean: the speed it needs is played as a speed, not as
+    /// a frame short or long every so often.
+    #[test]
+    fn a_live_input_on_a_clock_a_little_off_plays_its_tone_cleanly() {
+        for ppm in [-300.0, 300.0, 900.0] {
+            let (before, _) = live_tone(ppm, true);
+            let (after, dropouts) = live_tone(ppm, false);
+            println!(
+                "{ppm:+} ppm: THD+N {before:.1} dB with whole frames, {after:.1} dB now, {dropouts} cut or held"
+            );
+            assert!(after < -40.0, "{ppm} ppm: {after:.1} dB");
+            assert_eq!(dropouts, 0, "{ppm} ppm");
+        }
     }
 
     fn seconds(name: &str, default: u64) -> u64 {

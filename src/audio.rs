@@ -258,6 +258,8 @@ impl Engine {
         let (mut skipped, mut hurried) = (0, false);
         while !self.quit.load(Ordering::Relaxed) {
             let mix = self.read_mix();
+            // How long after its time this block is made, for what plays by stream time.
+            let late = pace.late_by(clock::now()) as f64 / clock::NS as f64;
             rack.refresh();
             buses.iter_mut().for_each(|b| b.fill(0.0));
             solo.fill(0.0);
@@ -292,12 +294,11 @@ impl Engine {
                     // Time the loop gave up went by for every input too: a file's
                     // sound stays with its picture, a live input drops what aged.
                     let fresh = || if strip.beside { Drift::beside_pictures() } else { Drift::default() };
-                    let take = match strip
-                        .live
-                        .then(|| drifts.entry((strip.id, strip.beside)).or_insert_with(fresh))
-                    {
+                    match strip.live.then(|| drifts.entry((strip.id, strip.beside)).or_insert_with(fresh)) {
                         Some(drift) => match &rt.playout {
-                            Some(po) => timed_take(po, ring, drift),
+                            Some(po) => {
+                                timed_fill(po, ring, drift, late, &mut tmp);
+                            }
                             None => {
                                 if skipped > 0 {
                                     drift.resync();
@@ -305,15 +306,17 @@ impl Engine {
                                 if hurried {
                                     drift.hurry();
                                 }
-                                drift.take(ring.queued(), FRAMES, held(ring, strip.may_wait))
+                                let take = drift.take(ring.queued(), FRAMES, held(ring, strip.may_wait));
+                                ring.discard(take.discard);
+                                drift.play_timed(&take, &mut tmp, &mut |b| ring.pull(b));
                             }
                         },
                         None => {
                             ring.discard(skipped as usize * FRAMES);
-                            Take { discard: 0, frames: FRAMES, silence: 0 }
+                            let take = Take { discard: 0, frames: FRAMES, silence: 0 };
+                            fill(ring, &take, &mut raw, &mut tmp);
                         }
-                    };
-                    fill(ring, &take, &mut raw, &mut tmp);
+                    }
                 }
                 let chain = chains.entry(strip.id).or_default();
                 chain.process(&mut tmp, &strip.cfg);
@@ -604,9 +607,24 @@ fn balance(b: f32) -> (f32, f32) {
 
 /// What to take from a network input's ring for the next block: the sound at
 /// the position its pictures are shown at (`playout`).
-pub(crate) fn timed_take(po: &Mutex<Playout>, ring: &Ring, drift: &mut Drift) -> Take {
-    let behind = po.lock().unwrap().behind(playout::clock(), ring.left());
+pub(crate) fn timed_take(po: &Mutex<Playout>, ring: &Ring, drift: &mut Drift, late: f64) -> Take {
+    let behind = po.lock().unwrap().behind_at(playout::clock(), late, ring.left());
     drift.take_timed(behind, FRAMES)
+}
+
+/// Makes the next block of a network input's sound in `out`, as `timed_take`
+/// says, played at the speed the input has against our clock.
+pub(crate) fn timed_fill(
+    po: &Mutex<Playout>,
+    ring: &Ring,
+    drift: &mut Drift,
+    late: f64,
+    out: &mut [f32],
+) -> Take {
+    let take = timed_take(po, ring, drift, late);
+    ring.discard(take.discard);
+    drift.play_timed(&take, out, &mut |b| ring.pull(b));
+    take
 }
 
 /// Makes one block of an input's sound in `out` as `take` says: old sound

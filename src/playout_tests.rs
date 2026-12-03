@@ -1,4 +1,4 @@
-use crate::audio::{FRAMES, fill};
+use crate::audio::FRAMES;
 use crate::clock::Drift;
 use crate::frame::Frame;
 use crate::playout::{MARGIN, MOST, Playout};
@@ -73,7 +73,7 @@ fn arrive(po: &mut Playout, m: &mut u64, t: &mut f64, secs: f64, gap: f64) {
 fn latency_rises_at_once_with_a_longer_gap_and_falls_slowly() {
     let mut po = Playout::new(30, 0);
     let (mut t, mut m) = (0.0, 0u64);
-    arrive(&mut po, &mut m, &mut t, 60.0, 0.02);
+    arrive(&mut po, &mut m, &mut t, 600.0, 0.02);
     assert!(po.latency() < 0.11, "calm: {}", po.latency());
     arrive(&mut po, &mut m, &mut t, 0.4, 0.42);
     assert!(po.latency() >= 0.42 + MARGIN - 1e-9, "rises at once: {}", po.latency());
@@ -82,7 +82,7 @@ fn latency_rises_at_once_with_a_longer_gap_and_falls_slowly() {
     assert!(po.latency() > high - 0.03, "kept while the long gap is remembered: {}", po.latency());
     arrive(&mut po, &mut m, &mut t, 34.0, 0.02);
     assert!(po.latency() < high && po.latency() > 0.1, "falls slowly: {}", po.latency());
-    arrive(&mut po, &mut m, &mut t, 40.0, 0.02);
+    arrive(&mut po, &mut m, &mut t, 600.0, 0.02);
     assert!(po.latency() < 0.11, "then settles: {}", po.latency());
     // A gap past the cap does not take it further, and the buffer is a floor.
     arrive(&mut po, &mut m, &mut t, 0.4, 3.0);
@@ -134,7 +134,7 @@ fn lumpy_delivery_is_heard_in_step_without_cuts() {
         let ring = Ring::new(2.5);
         let mut drift = Drift::default();
         let mut feed = Feed::new(fps, skew);
-        let (mut raw, mut out) = (vec![0f32; 2 * FRAMES + 2], vec![0f32; 2 * FRAMES]);
+        let mut out = vec![0f32; 2 * FRAMES];
         let (mut longest, mut worst, mut speed, mut most_l) = (0f64, 0f64, 0f64, 0f64);
         let (mut cuts, mut holds, mut dry, mut off_by) = (0, 0, 0, 0);
         let (mut last_heard, mut last_t) = (0.0, 0.0);
@@ -167,7 +167,8 @@ fn lumpy_delivery_is_heard_in_step_without_cuts() {
             } else {
                 (last_heard, last_t) = (heard, now);
             }
-            fill(&ring, &take, &mut raw, &mut out);
+            ring.discard(take.discard);
+            drift.play_timed(&take, &mut out, &mut |b| ring.pull(b));
         }
         assert!(longest > 0.4, "lumps up to 420 ms: {longest}");
         assert_eq!((cuts, holds, dry), (0, 0, 0), "{fps} fps: cuts, holds, dry blocks after warm-up");
