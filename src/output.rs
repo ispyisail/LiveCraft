@@ -264,10 +264,6 @@ pub fn audio_maps(tracks: usize) -> Vec<String> {
     args
 }
 
-/// A file killed mid-way stays playable: pieces are complete as they go.
-///
-/// Every picture of an editing profile is a keyframe, so fragments there are
-/// cut every second, not at every keyframe.
 /// The file a recording writes first: its path, or the first part of a split one.
 fn file_names(path: &str, split_minutes: u32) -> Vec<String> {
     if split_minutes == 0 {
@@ -277,6 +273,10 @@ fn file_names(path: &str, split_minutes: u32) -> Vec<String> {
     vec![format!("{stem}-000.{ext}")]
 }
 
+/// A file killed mid-way stays playable: pieces are complete as they go.
+///
+/// Every picture of an editing profile is a keyframe, so fragments there are
+/// cut every second, not at every keyframe.
 fn add_file_target(cmd: &mut Command, path: &str, split_minutes: u32, editing: bool) {
     let (stem, ext) = path.rsplit_once('.').unwrap_or((path, "mp4"));
     let fragmented = matches!(ext, "mp4" | "mov");
@@ -582,14 +582,14 @@ impl Encoder {
     /// ffmpeg makes the file before it opens the encoder, so a codec that
     /// will not start leaves an empty one behind. Only an empty file is
     /// removed, and only once ffmpeg has exited. Returns the paths removed.
-    fn remove_empty_file(&self) -> Vec<String> {
+    fn remove_empty_file(&self) {
         let exited = self.child.lock().unwrap().as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_))));
-        let Some((path, split)) = self.file.as_ref().filter(|_| exited) else { return Vec::new() };
-        file_names(path, *split)
-            .into_iter()
-            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == 0))
-            .filter(|p| std::fs::remove_file(p).is_ok())
-            .collect()
+        let Some((path, split)) = self.file.as_ref().filter(|_| exited) else { return };
+        for p in file_names(path, *split) {
+            if std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == 0) {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
     }
 
     /// When each picture in the file was taken, which places a moment of the
