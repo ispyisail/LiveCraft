@@ -297,7 +297,10 @@ impl Engine {
                         .then(|| drifts.entry((strip.id, strip.beside)).or_insert_with(fresh))
                     {
                         Some(drift) => match &rt.playout {
-                            Some(po) => timed_take(po, ring, drift),
+                            Some(po) => {
+                                timed_fill(po, ring, drift, &mut tmp);
+                                None
+                            }
                             None => {
                                 if skipped > 0 {
                                     drift.resync();
@@ -305,15 +308,17 @@ impl Engine {
                                 if hurried {
                                     drift.hurry();
                                 }
-                                drift.take(ring.queued(), FRAMES, held(ring, strip.may_wait))
+                                Some(drift.take(ring.queued(), FRAMES, held(ring, strip.may_wait)))
                             }
                         },
                         None => {
                             ring.discard(skipped as usize * FRAMES);
-                            Take { discard: 0, frames: FRAMES, silence: 0 }
+                            Some(Take { discard: 0, frames: FRAMES, silence: 0 })
                         }
                     };
-                    fill(ring, &take, &mut raw, &mut tmp);
+                    if let Some(take) = take {
+                        fill(ring, &take, &mut raw, &mut tmp);
+                    }
                 }
                 let chain = chains.entry(strip.id).or_default();
                 chain.process(&mut tmp, &strip.cfg);
@@ -607,6 +612,15 @@ fn balance(b: f32) -> (f32, f32) {
 pub(crate) fn timed_take(po: &Mutex<Playout>, ring: &Ring, drift: &mut Drift) -> Take {
     let behind = po.lock().unwrap().behind(playout::clock(), ring.left());
     drift.take_timed(behind, FRAMES)
+}
+
+/// Makes the next block of a network input's sound in `out`, as `timed_take`
+/// says, played at the speed the input has against our clock.
+pub(crate) fn timed_fill(po: &Mutex<Playout>, ring: &Ring, drift: &mut Drift, out: &mut [f32]) -> Take {
+    let take = timed_take(po, ring, drift);
+    ring.discard(take.discard);
+    drift.play_timed(&take, out, &mut |b| ring.pull(b));
+    take
 }
 
 /// Makes one block of an input's sound in `out` as `take` says: old sound
