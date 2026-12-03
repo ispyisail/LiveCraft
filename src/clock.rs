@@ -267,6 +267,10 @@ const GAIN_I: f64 = PULL * PULL / 4.0 / WINDOW as f64;
 /// `SPARE_CUT` now and then, a slower one runs dry and gets its margin back
 /// as a moment of silence. Real devices are within a few hundred ppm.
 const MOST_ADJUST: f64 = 1.0;
+/// As `MOST_ADJUST` for a network input played by stream time, which plays at
+/// its speed without steps (`Smooth`) and whose senders are further off: 3/960,
+/// about 3100 ppm.
+const MOST_ADJUST_SMOOTH: f64 = 3.0;
 
 /// What to take from a live input's ring for one block.
 #[derive(Debug, PartialEq)]
@@ -307,6 +311,8 @@ pub struct Drift {
     /// resampler that plays it at that speed (`play_timed`).
     speed: f64,
     smooth: Smooth,
+    /// The most frames more or less than a block `adjust` may take.
+    most: f64,
 }
 
 impl Default for Drift {
@@ -324,6 +330,7 @@ impl Default for Drift {
             beside: None,
             speed: 1.0,
             smooth: Smooth::default(),
+            most: MOST_ADJUST,
         }
     }
 }
@@ -584,14 +591,29 @@ impl Drift {
     /// it is skipped to it at once.
     pub fn take_timed(&mut self, behind: Option<i64>, block: usize) -> Take {
         self.speed = 1.0;
+        self.most = MOST_ADJUST_SMOOTH;
         match behind {
             Some(b) if b > SPARE_CUT => {
                 self.restart_window(SPARE_TARGET);
                 Take { discard: b as usize, frames: block, silence: 0 }
             }
-            Some(b) if b >= -SPARE_TARGET => self.take((b + SPARE_TARGET) as usize + block, block, false),
+            Some(b) if b >= -SPARE_TARGET => {
+                // The position moves smoothly, so the distance to it is no
+                // burst to ride out: the latest window says where the sound is,
+                // not the least of the last ten seconds, which kept a step in
+                // the position (a skip) out of sight for ten seconds.
+                let old = self.lows.len().saturating_sub(1);
+                self.lows.drain(..old);
+                self.take((b + SPARE_TARGET) as usize + block, block, false)
+            }
             _ => Take { discard: 0, frames: 0, silence: block },
         }
+    }
+
+    /// The speed the last block was played at, for a trace in a measuring test.
+    #[cfg(test)]
+    pub fn speed(&self) -> f64 {
+        self.speed
     }
 
     /// Makes the block `take` or `take_timed` just decided on in `out`: old sound is the
@@ -665,8 +687,9 @@ impl Drift {
                     self.lows.remove(0);
                 }
                 let off = (self.lows.iter().min().copied().unwrap_or(low) - SPARE_TARGET) as f64;
-                self.rate = (self.rate + GAIN_I * off).clamp(-MOST_ADJUST, MOST_ADJUST);
-                self.adjust = (self.rate + GAIN_P * off).clamp(-MOST_ADJUST, MOST_ADJUST);
+                let most = self.most;
+                self.rate = (self.rate + GAIN_I * off).clamp(-most, most);
+                self.adjust = (self.rate + GAIN_P * off).clamp(-most, most);
             }
         }
         if take.silence == 0 {

@@ -258,6 +258,8 @@ impl Engine {
         let (mut skipped, mut hurried) = (0, false);
         while !self.quit.load(Ordering::Relaxed) {
             let mix = self.read_mix();
+            // How long after its time this block is made, for what plays by stream time.
+            let late = pace.late_by(clock::now()) as f64 / clock::NS as f64;
             rack.refresh();
             buses.iter_mut().for_each(|b| b.fill(0.0));
             solo.fill(0.0);
@@ -295,7 +297,7 @@ impl Engine {
                     match strip.live.then(|| drifts.entry((strip.id, strip.beside)).or_insert_with(fresh)) {
                         Some(drift) => match &rt.playout {
                             Some(po) => {
-                                timed_fill(po, ring, drift, &mut tmp);
+                                timed_fill(po, ring, drift, late, &mut tmp);
                             }
                             None => {
                                 if skipped > 0 {
@@ -605,15 +607,21 @@ fn balance(b: f32) -> (f32, f32) {
 
 /// What to take from a network input's ring for the next block: the sound at
 /// the position its pictures are shown at (`playout`).
-pub(crate) fn timed_take(po: &Mutex<Playout>, ring: &Ring, drift: &mut Drift) -> Take {
-    let behind = po.lock().unwrap().behind(playout::clock(), ring.left());
+pub(crate) fn timed_take(po: &Mutex<Playout>, ring: &Ring, drift: &mut Drift, late: f64) -> Take {
+    let behind = po.lock().unwrap().behind_at(playout::clock(), late, ring.left());
     drift.take_timed(behind, FRAMES)
 }
 
 /// Makes the next block of a network input's sound in `out`, as `timed_take`
 /// says, played at the speed the input has against our clock.
-pub(crate) fn timed_fill(po: &Mutex<Playout>, ring: &Ring, drift: &mut Drift, out: &mut [f32]) -> Take {
-    let take = timed_take(po, ring, drift);
+pub(crate) fn timed_fill(
+    po: &Mutex<Playout>,
+    ring: &Ring,
+    drift: &mut Drift,
+    late: f64,
+    out: &mut [f32],
+) -> Take {
+    let take = timed_take(po, ring, drift, late);
     ring.discard(take.discard);
     drift.play_timed(&take, out, &mut |b| ring.pull(b));
     take
