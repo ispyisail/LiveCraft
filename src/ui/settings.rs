@@ -458,7 +458,7 @@ fn size_and_rate(
         }
         let every = crate::outsize::every(fps, *rate_div);
         let shown = if compact {
-            format!("{} fps", fps / every)
+            t!("settings.fps", fps = fps / every).to_string()
         } else if every == 1 {
             t!("settings.rate_project", fps = fps).to_string()
         } else {
