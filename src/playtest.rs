@@ -995,6 +995,7 @@ mod timing {
     use super::*;
     use crate::audio::{FRAMES, fill, timed_fill};
     use crate::clock::Drift;
+    use crate::playout;
 
     /// A live SRT stream whose picture goes white and whose sound beeps at
     /// the same moment, for 0.2 s every 2 s.
@@ -1087,13 +1088,14 @@ mod timing {
             }
             if now >= next {
                 next += tick;
+                let late = now.saturating_duration_since(next - tick).as_secs_f64();
                 blocks += 1;
                 let queued = ring.queued();
                 if queued > 0 && first_sound.is_none() {
                     first_sound = Some(blocks);
                 }
                 let take = match &rt.playout {
-                    Some(po) => timed_fill(po, &ring, &mut drift, &mut out),
+                    Some(po) => timed_fill(po, &ring, &mut drift, late, &mut out),
                     None => {
                         let take = drift.take(queued, FRAMES, false);
                         fill(&ring, &take, &mut raw, &mut out);
@@ -1177,6 +1179,8 @@ mod timing {
                 &rate,
                 "-readrate_initial_burst",
                 "0",
+                "-readrate_catchup",
+                &rate,
                 "-f",
                 "lavfi",
                 "-i",
@@ -1187,6 +1191,8 @@ mod timing {
                 &rate,
                 "-readrate_initial_burst",
                 "0",
+                "-readrate_catchup",
+                &rate,
                 "-f",
                 "lavfi",
                 "-i",
@@ -1250,8 +1256,14 @@ mod timing {
     /// A tone sent by a sender `ppm` fast, played as the sound loop plays a
     /// network input; returns THD+N (whole, median and worst half second) of the left
     /// channel after `warm` s, over `seconds` s, with how many blocks were
-    /// cut or silent. `LIVECRAFT_THD_WAV` names a file to keep the sound in.
-    pub fn tone(ppm: i64, warm: u64, seconds: u64) -> Result<(f64, f64, f64, usize, usize), String> {
+    /// cut or silent. With `stalls` the loop stops for 150 ms every 7 s and then
+    /// catches up with the blocks it owes, as a busy sound loop does. `LIVECRAFT_THD_WAV` names a file to keep the sound in.
+    pub fn tone(
+        ppm: i64,
+        warm: u64,
+        seconds: u64,
+        stalls: bool,
+    ) -> Result<(f64, f64, f64, usize, usize), String> {
         let port = free_udp_port()?;
         let sender = srt_tone_sender(port, ppm)?;
         sleep(Duration::from_secs(1));
@@ -1264,16 +1276,43 @@ mod timing {
         let tick = Duration::from_millis(20);
         let (mut next, mut blocks, mut first) = (Instant::now(), 0u64, None::<u64>);
         let (mut heard, mut cuts, mut silences) = (Vec::<f32>::new(), 0, 0);
+        let tracing = std::env::var_os("LIVECRAFT_THD_VERBOSE").is_some();
+        let mut trace = std::collections::VecDeque::<String>::new();
+        let mut last_p = 0f64;
         let hard_end = Instant::now() + Duration::from_secs(40 + warm + seconds);
         while Instant::now() < hard_end {
             if Instant::now() >= next {
                 next += tick;
+                let late = Instant::now().saturating_duration_since(next - tick).as_secs_f64();
                 blocks += 1;
                 if first.is_none() && ring.queued() > 0 {
                     first = Some(blocks);
                 }
+                if let Some(po) = rt.playout.as_ref().filter(|_| tracing) {
+                    let mut po = po.lock().unwrap();
+                    let behind = po.behind(playout::clock(), ring.left());
+                    let line = format!(
+                        "t {:.3} speed {:+.0} ppm behind {behind:?} queued {} pushed {} {}",
+                        playout::clock(),
+                        (drift.speed() - 1.0) * 1e6,
+                        ring.queued(),
+                        ring.pushed(),
+                        po.trace(playout::clock())
+                    );
+                    if let Some(p) = po.position() {
+                        if p - last_p > 0.05 && last_p > 0.0 {
+                            println!("  JUMP {:.3} s: {line}", p - last_p);
+                            println!("       before: {}", trace.back().map_or("", |s| s.as_str()));
+                        }
+                        last_p = p;
+                    }
+                    trace.push_back(line);
+                    if trace.len() > 900 {
+                        trace.pop_front();
+                    }
+                }
                 let take = match &rt.playout {
-                    Some(po) => timed_fill(po, &ring, &mut drift, &mut out),
+                    Some(po) => timed_fill(po, &ring, &mut drift, late, &mut out),
                     None => {
                         let take = drift.take(ring.queued(), FRAMES, false);
                         fill(&ring, &take, &mut raw, &mut out);
@@ -1287,6 +1326,11 @@ mod timing {
                         && (take.discard > 0 || take.silence > 0)
                     {
                         let l = rt.playout.as_ref().map_or(0.0, |p| p.lock().unwrap().latency());
+                        trace
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| i % 25 == 0 || i + 6 > trace.len())
+                            .for_each(|(_, l)| println!("      {l}"));
                         println!(
                             "  block {} (t {:.2} s): {take:?}, L {l:.3} s, queued {}",
                             blocks - f - 50 * warm,
@@ -1299,11 +1343,15 @@ mod timing {
                         break;
                     }
                 }
+                if stalls && blocks % 350 == 0 {
+                    sleep(Duration::from_millis(150));
+                }
             }
             sleep(Duration::from_millis(2));
         }
         rt.shutdown();
         stop(sender);
+        trace.iter().step_by(50).for_each(|l| println!("      {l}"));
         if heard.len() < 48_000 * seconds as usize / 2 {
             return Err(format!("trop peu de son entendu : {} échantillons", heard.len()));
         }
@@ -1324,26 +1372,33 @@ mod timing {
     }
 
     /// `cargo test network_sound_distortion -- --ignored --nocapture`: a
-    /// network input's 1 kHz tone from a sender at 0 and +1000 ppm must keep
-    /// THD+N under -40 dB, taken as the median half second so that a rare
-    /// dropout (counted and printed) does not decide it (a clean path gives about -57 dB).
+    /// network input's 1 kHz tone from a sender at 0 and +1000 ppm, two
+    /// minutes each, and at +1000 ppm with the sound loop stalling now and
+    /// then, must keep THD+N of the whole recording under -40 dB (a clean
+    /// path gives about -58 dB), with no block cut or silent after the
+    /// warm-up. The median half second is printed too.
     /// `LIVECRAFT_TIMING_WARM` and `LIVECRAFT_TIMING_SECONDS` set the warm-up
     /// and the measure.
     #[test]
-    #[ignore = "measure: needs FFmpeg, runs for about a minute"]
+    #[ignore = "measure: needs FFmpeg, runs for about seven minutes"]
     fn network_sound_distortion() {
-        let (warm, run) = (seconds("LIVECRAFT_TIMING_WARM", 8), seconds("LIVECRAFT_TIMING_SECONDS", 30));
+        let (warm, run) = (seconds("LIVECRAFT_TIMING_WARM", 8), seconds("LIVECRAFT_TIMING_SECONDS", 120));
         let mut bad = Vec::new();
-        for ppm in [0, 1000] {
-            let (whole, median, worst, cuts, silences) = tone(ppm, warm, run).unwrap();
+        let mut cases = vec![(0, false), (1000, false), (1000, true)];
+        if let Some(only) = std::env::var("LIVECRAFT_THD_ONLY").ok().and_then(|v| v.parse().ok()) {
+            cases = vec![(only, std::env::var_os("LIVECRAFT_THD_STALLS").is_some())];
+        }
+        for (ppm, stalls) in cases {
+            let (whole, median, worst, cuts, silences) = tone(ppm, warm, run, stalls).unwrap();
             println!(
-                "sender {ppm:+} ppm: THD+N {median:.1} dB median half second ({whole:.1} over all, worst {worst:.1}), cut blocks {cuts}, silent blocks {silences}"
+                "sender {ppm:+} ppm{}: THD+N {whole:.1} dB over all (median half second {median:.1}, worst {worst:.1}), cut blocks {cuts}, silent blocks {silences}",
+                if stalls { ", loop stalling" } else { "" }
             );
-            if median > -40.0 {
-                bad.push(format!("{ppm} ppm: {median:.1} dB"));
+            if whole > -40.0 || cuts > 0 || silences > 0 {
+                bad.push(format!("{ppm} ppm, stalls {stalls}: {whole:.1} dB, {cuts} cut, {silences} silent"));
             }
         }
-        assert!(bad.is_empty(), "THD+N of the median half second above -40 dB: {bad:?}");
+        assert!(bad.is_empty(), "{bad:?}");
     }
 
     /// A live input whose device or sender clock is `ppm` fast, a 1 kHz tone
