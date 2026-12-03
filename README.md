@@ -98,7 +98,8 @@ in the standard CLAP folders and in `CLAP_PATH`.
 **Outputs.** Two recorders, up to five stream destinations sharing one encode, with sound and picture
 kept on one shared clock over long recordings, separate recordings per
 input, SRT output, the program with sound as an NDI or OMT source, fullscreen and external windows,
-multiview. NVENC, Quick Sync and AMF are used when your FFmpeg offers them.
+multiview. Recordings and streams use the graphics card's H.264 encoder by default (NVENC, Quick Sync or
+AMF, the first that passes a test encode), and libx264 when none does.
 
 **Show tools.** Instant replay with events and tags and marks that stay exact when frames are dropped, playlists, triggers, data sources from CSV,
 scripts, VISCA PTZ control, a telestrator, video delays that show an input again with its sound up to
