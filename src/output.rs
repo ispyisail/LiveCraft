@@ -738,9 +738,10 @@ impl Encoder {
     /// waiting for them. Its input pipe can break while it is still saying
     /// why (a stream whose receiver went away takes a moment over its
     /// connection), and what is shown, and whether the card is blamed, both
-    /// come from those words.
+    /// come from those words. Only an output with a hardware encoder waits:
+    /// nothing else is judged by them, so the others are reported at once.
     pub fn last_words_in(&self) -> bool {
-        if self.log_done.load(Ordering::Acquire) {
+        if self.retry.is_none() || self.log_done.load(Ordering::Acquire) {
             return true;
         }
         // Already clear either way: nothing later would change the verdict,
@@ -1196,5 +1197,30 @@ mod tests {
         assert_eq!(finished.recv_timeout(Duration::from_secs(60)), Ok(false));
         let ends = Padding { pictures: 30, samples: 0, picture_end: 9.0, sound_end: 10.0 };
         assert_eq!(*padded.lock().unwrap(), Some(ends));
+    }
+
+    /// Only an output with a hardware encoder waits for ffmpeg's last words,
+    /// and even it not when they already say whose fault the end is.
+    #[test]
+    fn only_a_hardware_output_waits_for_the_last_words() {
+        let mut enc = finishing(idle_process(2), Duration::ZERO, 0);
+        assert!(enc.last_words_in(), "a software encoder is judged at once");
+        enc.retry = Some(Spec {
+            label: String::new(),
+            target: Target::Srt(String::new()),
+            codec: "h264_nvenc".into(),
+            w: 1920,
+            h: 1080,
+            fps: 30,
+            kbps: 6000,
+            audio_kbps: 160,
+            audio: AudioPick::MASTER,
+        });
+        assert!(!enc.last_words_in(), "a hardware one with nothing said yet waits");
+        *enc.log.lock().unwrap() = "[flv @ 0] Error number -10054 occurred: Connection reset".into();
+        assert!(enc.last_words_in(), "its destination is already blamed");
+        *enc.log.lock().unwrap() = String::new();
+        enc.hardware_fault.store(true, Ordering::Relaxed);
+        assert!(enc.last_words_in(), "and so is the card");
     }
 }

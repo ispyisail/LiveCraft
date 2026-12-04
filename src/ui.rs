@@ -134,7 +134,6 @@ impl Saved {
         match serde_json::from_slice::<Self>(&bytes) {
             Ok(mut saved) => {
                 saved.each_secret(secret::open);
-                saved.project.migrate();
                 saved
             }
             Err(_) => {
