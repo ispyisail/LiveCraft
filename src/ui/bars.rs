@@ -434,10 +434,6 @@ pub(super) fn read_project(path: &str) -> Result<Project, String> {
     std::fs::read(path)
         .map_err(|e| e.to_string())
         .and_then(|b| serde_json::from_slice::<Project>(&b).map_err(|e| e.to_string()))
-        .map(|mut p| {
-            p.migrate();
-            p
-        })
 }
 
 /// Why a named project did not open, with its file name and the reader's

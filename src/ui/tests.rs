@@ -595,6 +595,38 @@ fn a_recording_profile_for_editing_is_chosen_in_the_settings() {
     end(h);
 }
 
+/// The recorder's codec list starts with "Automatic", which is kept in the
+/// project when chosen, and a saved codec is left as it was.
+#[test]
+fn the_automatic_codec_is_offered_and_saved() {
+    let mut p = small_project();
+    p.records[0].codec = "libx264".into();
+    p.records[1].codec = "libx264".into();
+    let mut h = desk(p);
+    h.state_mut().settings_open = true;
+    h.state_mut().settings_tab = 3;
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label_contains("Automatique").count(), 0, "a saved libx264 is not changed");
+    // Each recorder has its profile list, then its codec list.
+    h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).unwrap().click();
+    h.run_steps(3);
+    let entry = h.get_all_by_label_contains("Automatique").next().expect("an Automatic entry");
+    assert!(
+        egui_kittest::kittest::NodeT::accesskit_node(&entry)
+            .label()
+            .is_some_and(|l| l.starts_with("Automatique (") && !l.contains("))")),
+        "its label says what it comes to, or that it is being checked"
+    );
+    entry.click();
+    h.run_steps(3);
+    assert_eq!(project(&h).records[0].codec, "auto");
+    assert_eq!(project(&h).records[1].codec, "libx264", "the other recorder is left alone");
+    let saved = serde_json::to_string(&project(&h)).unwrap();
+    let reopened: Project = serde_json::from_str(&saved).unwrap();
+    assert_eq!(reopened.records[0].codec, "auto");
+    end(h);
+}
+
 #[test]
 fn a_settings_change_does_not_undo_what_the_desk_just_did() {
     let mut h = desk(small_project());
