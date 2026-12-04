@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn a_camera_starts_off_as_looking_at_every_picture_costs_a_quarter_core() {
-        let camera = Kind::Camera { device: "cam".into(), ptz_host: String::new() };
+        let camera = Kind::Camera { device: "cam".into(), ptz_host: String::new(), mode: String::new() };
         assert_eq!(Input::new(1, "cam", camera).deinterlace, Deinterlace::Off);
         let stream = Kind::Network { url: "srt://x".into(), buffer_ms: 0 };
         assert_eq!(Input::new(2, "net", stream).deinterlace, Deinterlace::Auto);
