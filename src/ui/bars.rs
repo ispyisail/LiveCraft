@@ -267,10 +267,8 @@ impl App {
             if m {
                 self.windows_on[2] = !self.windows_on[2];
             }
-            let stream_name = match stream_state {
-                crate::outputs::StreamState::Reconnecting(n) => t!("bars.stream_reconnecting", n = n),
-                _ => timed(t!("bars.stream"), stream),
-            };
+            // Reconnecting shows in the status line, not twice.
+            let stream_name = timed(t!("bars.stream"), stream);
             let (g, m) = gear_button(ui, &stream_name, streaming);
             if g {
                 self.open_settings(4);
