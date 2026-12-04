@@ -51,6 +51,27 @@ pub fn stream_size(line: &str) -> Option<(usize, usize)> {
     })
 }
 
+/// Whether a line of ffmpeg's log describing an input stream names an RGB
+/// pixel format (`bgr0`, `rgb24`, `gbrp`...), the second of the stream's
+/// comma separated parts outside brackets: `Video: bmp, bgra, 1920x1080`.
+fn rgb_format(line: &str) -> bool {
+    let line = &line[line.find("Video:").map_or(0, |at| at + 6)..];
+    let (mut depth, mut part, mut format) = (0, 0, String::new());
+    for c in line.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => part += 1,
+            _ if part == 1 && depth == 0 && !c.is_whitespace() => format.push(c),
+            _ => {}
+        }
+        if part > 1 {
+            break;
+        }
+    }
+    ["rgb", "bgr", "argb", "abgr", "gbr", "0rgb", "0bgr"].iter().any(|p| format.starts_with(p))
+}
+
 /// The colour matrix a picture's YUV is in. What an input's pipe carries is
 /// whatever its source was made for, and the conversion to RGB must use it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -87,6 +108,11 @@ impl Matrix {
             })
         });
         named.or_else(|| {
+            // An RGB source (a screen) is made YUV by ffmpeg's scaler, in BT.601
+            // whatever the size: it says nothing of it, the scaler's default is.
+            if rgb_format(line) {
+                return Some(Matrix::Bt601);
+            }
             // Raw devices say nothing of colour: the size is all there is.
             let (w, h) = stream_size(line)?;
             Some(Matrix::assumed_for(w, h))
@@ -414,6 +440,12 @@ mod tests {
         assert_eq!(
             at("Stream #0:0: Video: h264 (High), yuv420p(tv, progressive), 1920x1080, 25 fps"),
             Some(Matrix::Bt709)
+        );
+        // RGB is made YUV by the scaler in BT.601, at any size.
+        assert_eq!(at("Stream #0:0: Video: bmp, bgra, 1920x1080, 30 fps"), Some(Matrix::Bt601));
+        assert_eq!(
+            at("Stream #0:0: Video: rawvideo (BGRA / 0x41524742), bgr0, 2560x1440, 30 fps"),
+            Some(Matrix::Bt601)
         );
         // A camera's raw pictures say nothing but their size.
         assert_eq!(
