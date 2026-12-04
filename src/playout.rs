@@ -23,10 +23,14 @@ pub(crate) const MOST: f64 = 1.0;
 const START: f64 = 0.5;
 /// How fast `L` is lowered once gaps shrink, in seconds per second: slower
 /// than `P` can follow, or `P` falls behind its target and, at `JUMP`, skips
-/// to it, which cuts that much sound (0.010 did so every ten seconds). What is left of `SLEW` follows a sender's clock.
+/// to it, which cuts that much sound (0.010 did so every ten seconds). At
+/// this pace the latency falls from 1 s to 0.1 s in (1 - 0.1) / 0.0008, about
+/// 1125 s: 19 minutes.
 const DECAY: f64 = 0.0008;
 /// How far `P`'s speed may differ from the clock's when it follows its
-/// target: `Drift` follows the sound within about three thousandths (`MOST_ADJUST_SMOOTH`).
+/// target, as a fraction: 600 ppm. With what `CATCH` adds it reaches what
+/// `Drift` follows for a network input (3 frames a block, about 3100 ppm) at
+/// 70 ms from the target, so the sound kept at `P` keeps up with `P`.
 const SLEW: f64 = 0.0006;
 /// The speed `P` may have beyond `SLEW` once it is further than `NEAR` from
 /// its target, per second of distance beyond it: a sender whose clock is a
@@ -34,6 +38,7 @@ const SLEW: f64 = 0.0006;
 /// target, instead of falling behind until `JUMP` skips (and cuts) a tenth of
 /// a second of sound.
 const CATCH: f64 = 0.05;
+/// Seconds from its target within which `P` follows at `SLEW` at most.
 const NEAR: f64 = 0.02;
 /// Further than this from its target, `P` skips or waits instead of
 /// following gently.
@@ -331,10 +336,8 @@ impl Playout {
                 } else if self.waiting {
                     p
                 } else {
-                    {
-                        let slew = SLEW + (err.abs() - NEAR).max(0.0) * CATCH;
-                        p + dt * (1.0 + (err * 0.1).clamp(-slew, slew))
-                    }
+                    let slew = SLEW + (err.abs() - NEAR).max(0.0) * CATCH;
+                    p + dt * (1.0 + (err * 0.1).clamp(-slew, slew))
                 };
                 // Never ahead of what has arrived: it waits for it.
                 to.min(newest.max(p))
