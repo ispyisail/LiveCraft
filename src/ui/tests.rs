@@ -496,6 +496,7 @@ fn the_settings_show_and_switch_what_composes_the_picture() {
     }
     h.run_steps(2);
     assert!(h.query_by_label_contains("Sur le processeur : choisi dans les réglages").is_some());
+    assert!(h.query_by_label_contains("seule la carte graphique les fait plus petites").is_some());
     let seq = engine.program_seq.load(Ordering::Acquire);
     click(&mut h, "Coupe");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -589,6 +590,38 @@ fn a_recording_profile_for_editing_is_chosen_in_the_settings() {
     end(h);
 }
 
+/// The recorder's codec list starts with "Automatic", which is kept in the
+/// project when chosen, and a saved codec is left as it was.
+#[test]
+fn the_automatic_codec_is_offered_and_saved() {
+    let mut p = small_project();
+    p.records[0].codec = "libx264".into();
+    p.records[1].codec = "libx264".into();
+    let mut h = desk(p);
+    h.state_mut().settings_open = true;
+    h.state_mut().settings_tab = 3;
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label_contains("Automatique").count(), 0, "a saved libx264 is not changed");
+    // Each recorder has its profile list, then its codec list.
+    h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).unwrap().click();
+    h.run_steps(3);
+    let entry = h.get_all_by_label_contains("Automatique").next().expect("an Automatic entry");
+    assert!(
+        egui_kittest::kittest::NodeT::accesskit_node(&entry)
+            .label()
+            .is_some_and(|l| l.starts_with("Automatique (") && !l.contains("))")),
+        "its label says what it comes to, or that it is being checked"
+    );
+    entry.click();
+    h.run_steps(3);
+    assert_eq!(project(&h).records[0].codec, "auto");
+    assert_eq!(project(&h).records[1].codec, "libx264", "the other recorder is left alone");
+    let saved = serde_json::to_string(&project(&h)).unwrap();
+    let reopened: Project = serde_json::from_str(&saved).unwrap();
+    assert_eq!(reopened.records[0].codec, "auto");
+    end(h);
+}
+
 /// Each recorder and stream destination picks its own size and rate, within
 /// the project's: its height at the project's shape, and the project's rate
 /// or a division of it.
@@ -654,35 +687,63 @@ fn a_recording_is_set_by_quality_from_the_settings() {
     end(h);
 }
 
-/// The recorder's codec list starts with "Automatic", which is kept in the
-/// project when chosen, and a saved codec is left as it was.
+/// The same pickers on the streaming tab: a destination of its own quality
+/// has them, and what it picks is its own.
 #[test]
-fn the_automatic_codec_is_offered_and_saved() {
+fn a_stream_destination_picks_its_own_size_and_rate() {
     let mut p = small_project();
-    p.records[0].codec = "libx264".into();
-    p.records[1].codec = "libx264".into();
+    (p.out_w, p.out_h) = (1280, 720);
+    p.streams[1].shared = false;
     let mut h = desk(p);
     h.state_mut().settings_open = true;
-    h.state_mut().settings_tab = 3;
+    h.state_mut().settings_tab = 4;
     h.run_steps(3);
-    assert_eq!(h.query_all_by_label_contains("Automatique").count(), 0, "a saved libx264 is not changed");
-    // Each recorder has its profile list, then its codec list.
-    h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(1).unwrap().click();
+    // Destination 1: codec, size, rate; then destination 2: codec, size, rate.
+    let boxes = h.get_all_by_role(egui::accesskit::Role::ComboBox).count();
+    assert!(boxes >= 6, "{boxes} combo boxes");
+    h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(4).unwrap().click();
     h.run_steps(3);
-    let entry = h.get_all_by_label_contains("Automatique").next().expect("an Automatic entry");
-    assert!(
-        egui_kittest::kittest::NodeT::accesskit_node(&entry)
-            .label()
-            .is_some_and(|l| l.starts_with("Automatique (") && !l.contains("))")),
-        "its label says what it comes to, or that it is being checked"
-    );
-    entry.click();
+    click(&mut h, "360p (640x360)");
+    assert_eq!(project(&h).streams[1].size, "360p");
+    h.get_all_by_role(egui::accesskit::Role::ComboBox).nth(5).unwrap().click();
     h.run_steps(3);
-    assert_eq!(project(&h).records[0].codec, "auto");
-    assert_eq!(project(&h).records[1].codec, "libx264", "the other recorder is left alone");
-    let saved = serde_json::to_string(&project(&h)).unwrap();
-    let reopened: Project = serde_json::from_str(&saved).unwrap();
-    assert_eq!(reopened.records[0].codec, "auto");
+    click(&mut h, "1/3 de la cadence du projet (10 i/s)");
+    assert_eq!(project(&h).streams[1].rate_div, 3);
+    assert_eq!((project(&h).streams[0].size.as_str(), project(&h).streams[0].rate_div), ("", 1));
+    end(h);
+}
+
+/// The compact row of an SRT output shows the numbers only, and picks the
+/// same as the others.
+#[test]
+fn an_srt_output_picks_its_own_size_and_rate() {
+    let mut p = small_project();
+    (p.out_w, p.out_h) = (1280, 720);
+    let mut h = desk(p);
+    h.state_mut().settings_open = true;
+    h.state_mut().settings_tab = 2;
+    h.run_steps(3);
+    // Four rows, each with a size and a rate (named when hovered, the words
+    // the interface speaks), the rate in the translated unit.
+    assert_eq!(h.query_all_by_label("Taille").count(), 4);
+    assert_eq!(h.query_all_by_label("Cadence").count(), 4);
+    let shown = |h: &Harness<'static, App>, name: &str| -> Vec<String> {
+        h.get_all_by_label(name)
+            .map(|n| egui_kittest::kittest::NodeT::accesskit_node(&n).value().unwrap_or_default().to_string())
+            .collect()
+    };
+    assert_eq!(shown(&h, "Taille"), ["1280x720"; 4]);
+    assert_eq!(shown(&h, "Cadence"), ["30 i/s"; 4], "the translated unit, not a fixed English one");
+    h.get_all_by_label("Taille").next().unwrap().click();
+    h.run_steps(3);
+    click(&mut h, "540p (960x540)");
+    assert_eq!(project(&h).srt[0].size, "540p");
+    h.get_all_by_label("Cadence").next().unwrap().click();
+    h.run_steps(3);
+    click(&mut h, "1/2 de la cadence du projet (15 i/s)");
+    assert_eq!(project(&h).srt[0].rate_div, 2);
+    assert_eq!(shown(&h, "Cadence")[..2], ["15 i/s", "30 i/s"]);
+    assert_eq!((project(&h).srt[1].size.as_str(), project(&h).srt[1].rate_div), ("", 1));
     end(h);
 }
 

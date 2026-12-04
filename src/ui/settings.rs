@@ -152,10 +152,15 @@ impl App {
             Compositor::Starting => t!("settings.compositor_starting").to_string(),
             Compositor::Gpu(name) => t!("settings.on_gpu", name = name),
             // Wanted but refused or given up: it can be tried again.
-            Compositor::Cpu(why) if on => {
-                format!("{}\n{}", t!("settings.on_cpu", reason = why), t!("settings.gpu_try_again"))
+            Compositor::Cpu(why) if on => format!(
+                "{}\n{}\n{}",
+                t!("settings.on_cpu", reason = why),
+                t!("settings.cpu_sizes"),
+                t!("settings.gpu_try_again")
+            ),
+            Compositor::Cpu(why) => {
+                format!("{}\n{}", t!("settings.on_cpu", reason = why), t!("settings.cpu_sizes"))
             }
-            Compositor::Cpu(why) => t!("settings.on_cpu", reason = why),
         };
         ui.label(RichText::new(line).small().color(DIM));
     }
@@ -494,7 +499,7 @@ fn size_and_rate(
         }
         let every = crate::outsize::every(fps, *rate_div);
         let shown = if compact {
-            format!("{} fps", fps / every)
+            t!("settings.fps", fps = fps / every).to_string()
         } else if every == 1 {
             t!("settings.rate_project", fps = fps).to_string()
         } else {
