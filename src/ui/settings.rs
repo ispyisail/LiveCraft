@@ -310,10 +310,10 @@ impl App {
                     });
                     ui.horizontal(|ui| {
                         ui.label(t!("settings.rate"));
-                        ui.selectable_value(&mut r.rate, RateMode::Bitrate, t!("settings.rate_bitrate"));
-                        ui.selectable_value(&mut r.rate, RateMode::Quality, t!("settings.rate_quality"));
+                        ui.selectable_value(&mut r.rate_mode, RateMode::Bitrate, t!("settings.rate_bitrate"));
+                        ui.selectable_value(&mut r.rate_mode, RateMode::Quality, t!("settings.rate_quality"));
                     });
-                    match r.rate {
+                    match r.rate_mode {
                         RateMode::Bitrate => {
                             ui.add(
                                 egui::Slider::new(&mut r.video_kbps, 1000..=100000)
@@ -322,7 +322,7 @@ impl App {
                         }
                         RateMode::Quality => {
                             ui.add(egui::Slider::new(&mut r.quality, 0..=100).text(t!("settings.quality")));
-                            if !crate::hwenc::has_quality(&r.codec) {
+                            if !crate::hwenc::has_quality(r.encoder()) {
                                 ui.label(RichText::new(t!("settings.quality_unmapped")).small().color(DIM));
                             }
                         }
