@@ -1223,6 +1223,15 @@ mod tests {
         assert!(!lacks_audio_stream("  Stream #0:0: Video: h264, 1920x1080, 25 fps"));
     }
 
+    /// The tests that run ffmpeg skip without it, as on the CI runners.
+    fn have_ffmpeg() -> bool {
+        let found = ffmpeg().arg("-version").stdout(Stdio::null()).status().is_ok_and(|s| s.success());
+        if !found {
+            eprintln!("ignoré : pas de ffmpeg");
+        }
+        found
+    }
+
     /// A three-second test file with a picture and optionally a tone, made by
     /// ffmpeg. The input loop reads it as it would a network stream, and starts
     /// it again at its end.
@@ -1276,6 +1285,9 @@ mod tests {
 
     #[test]
     fn a_video_only_stream_gives_pictures() {
+        if !have_ffmpeg() {
+            return;
+        }
         let path = local_stream(false);
         let (rt, pictures, _) = run_on(path.to_str().unwrap(), false);
         let _ = std::fs::remove_file(&path);
@@ -1292,6 +1304,9 @@ mod tests {
     /// `-hwaccel none` stands for a card, so this runs on any machine.
     #[test]
     fn a_video_only_stream_leaves_the_card_state_alone() {
+        if !have_ffmpeg() {
+            return;
+        }
         const CARD: Hardware = &["-hwaccel", "none"];
         let path = local_stream(false);
         for round in 0..5 {
@@ -1308,6 +1323,9 @@ mod tests {
     /// A slow reader of the log is still waited for.
     #[test]
     fn the_log_is_read_to_its_end_before_it_is_judged() {
+        if !have_ffmpeg() {
+            return;
+        }
         let path = local_stream(false);
         let rt = InputRt::new(true, true);
         let mut child = ffmpeg()
@@ -1334,6 +1352,9 @@ mod tests {
 
     #[test]
     fn a_stream_with_sound_still_gives_pictures_and_sound() {
+        if !have_ffmpeg() {
+            return;
+        }
         let path = local_stream(true);
         let (_rt, pictures, sound) = run_on(path.to_str().unwrap(), true);
         let _ = std::fs::remove_file(&path);
