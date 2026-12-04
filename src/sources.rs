@@ -1211,22 +1211,26 @@ fn run_telestrator(rt: &InputRt, w: usize, h: usize) {
 /// Reads ffmpeg's log on the side: keeps the file length, its chapters and
 /// the last line.
 pub(crate) fn watch_log(rt: &Arc<InputRt>, child: &mut Child) -> Arc<Mutex<String>> {
-    watch_log_noting(rt, child, |_| {})
+    watch_log_noting(rt, child, |_| {}).0
 }
 
-/// Like `watch_log`, also showing every line to `note` as it arrives.
+/// Like `watch_log`, also showing every line to `note` as it arrives. The
+/// reader's handle tells when ffmpeg's last line has been seen: the log
+/// closes after the pictures do, so a decision made from a noted line waits
+/// for it with `log_read_to_end`.
 pub(crate) fn watch_log_noting(
     rt: &Arc<InputRt>,
     child: &mut Child,
     note: impl Fn(&str) + Send + 'static,
-) -> Arc<Mutex<String>> {
+) -> (Arc<Mutex<String>>, Option<thread::JoinHandle<()>>) {
     let last = Arc::new(Mutex::new(String::new()));
     // A new process may open another source: its log says again.
     rt.matrix.store(MATRIX_UNKNOWN, Ordering::Relaxed);
     rt.source_size.store(0, Ordering::Relaxed);
+    let mut reader = None;
     if let Some(err) = child.stderr.take() {
         let (rt, sink) = (rt.clone(), last.clone());
-        thread::spawn(move || {
+        reader = Some(thread::spawn(move || {
             // The output is described too, with chapters shifted by any seek.
             let mut in_output = false;
             for line in BufReader::new(err).lines().map_while(Result::ok) {
@@ -1256,9 +1260,19 @@ pub(crate) fn watch_log_noting(
                 }
                 *sink.lock().unwrap() = line;
             }
-        });
+        }));
     }
-    last
+    (last, reader)
+}
+
+/// Waits until a log reader has seen ffmpeg's last line, at most `limit`: the
+/// process is being ended, so its log closes soon after.
+pub(crate) fn log_read_to_end(reader: Option<thread::JoinHandle<()>>, limit: Duration) {
+    let Some(reader) = reader else { return };
+    let deadline = Instant::now() + limit;
+    while !reader.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// ffmpeg's answer when the sound output was given a map that matched nothing:
@@ -1469,7 +1483,9 @@ fn run_capture_with(
     let mut state = CardState::new(card.is_some());
     let mut tries = crate::capture_mode::Fallback::new(fallback.is_some());
     // Set once a stream proves to carry no sound. It is kept until the input
-    // starts again, which is when the URL or source may have changed.
+    // starts again, which is when the URL or source may have changed. A stream
+    // whose sound starts later than ffmpeg's probe also counts as silent, and
+    // stays so until then.
     let mut no_audio = false;
     while !rt.stopped() {
         let pipe = Pipe::live(rt.on_card.load(Ordering::Relaxed), w, h);
@@ -1530,7 +1546,7 @@ fn run_capture_with(
         };
         let no_audio_seen = Arc::new(AtomicBool::new(false));
         let seen = no_audio_seen.clone();
-        let log = watch_log_noting(rt, &mut child, move |line| {
+        let (log, reader) = watch_log_noting(rt, &mut child, move |line| {
             if lacks_audio_stream(line) {
                 seen.store(true, Ordering::Relaxed);
             }
@@ -1588,6 +1604,11 @@ fn run_capture_with(
         }
         if switched {
             continue;
+        }
+        // The refusal is a line of the log, read on its own thread: the
+        // pictures can end before that thread has seen it.
+        if sends_audio {
+            log_read_to_end(reader, Duration::from_secs(3));
         }
         if sends_audio && no_audio_seen.load(Ordering::Relaxed) {
             // The sound output was refused, so this session never sent a
@@ -2238,7 +2259,10 @@ mod tests {
     /// ffmpeg. The input loop reads it as it would a network stream, and starts
     /// it again at its end.
     fn local_stream(with_sound: bool) -> std::path::PathBuf {
-        let name = format!("livecraft-test-{}-{}.ts", std::process::id(), with_sound);
+        // One file per call: tests run side by side and remove theirs.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("livecraft-test-{}-{n}-{with_sound}.ts", std::process::id());
         let path = std::env::temp_dir().join(name);
         let mut cmd = ffmpeg();
         cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
@@ -2266,10 +2290,14 @@ mod tests {
     /// Runs the real input loop on `url` until pictures (and sound, when
     /// `want_sound`) have arrived, then stops it.
     fn run_on(url: &str, want_sound: bool) -> (Arc<InputRt>, bool, bool) {
+        run_with(url, want_sound, None)
+    }
+
+    fn run_with(url: &str, want_sound: bool, card: Option<Hardware>) -> (Arc<InputRt>, bool, bool) {
         let rt = InputRt::new(true, true);
         let worker = rt.clone();
         let args = vec!["-i".to_string(), url.to_string()];
-        let run = thread::spawn(move || run_capture(&worker, args, 320, 240, 25, None));
+        let run = thread::spawn(move || run_capture(&worker, args, 320, 240, 25, card));
         let pictures = wait_until(Duration::from_secs(20), || rt.latest().is_some());
         let sound = !want_sound
             || wait_until(Duration::from_secs(10), || rt.audio.as_ref().is_some_and(|a| a.queued() > 4_800));
@@ -2288,6 +2316,52 @@ mod tests {
             rt.launches.load(Ordering::Relaxed) >= 2,
             "the refused sound output should have cost one restart"
         );
+    }
+
+    /// The refused sound output is no fault of the card: the input stays on
+    /// it. The refusal is read from the log on another thread, so the check
+    /// must wait for that thread; run a few times, as a lost race is rare.
+    /// `-hwaccel none` stands for a card, so this runs on any machine.
+    #[test]
+    fn a_video_only_stream_leaves_the_card_state_alone() {
+        const CARD: Hardware = &["-hwaccel", "none"];
+        let path = local_stream(false);
+        for round in 0..5 {
+            let (rt, pictures, _) = run_with(path.to_str().unwrap(), false, Some(CARD));
+            assert!(pictures, "round {round}: a stream with no sound showed nothing");
+            assert!(
+                rt.hardware.load(Ordering::Relaxed),
+                "round {round}: the refused sound output moved the input off the card"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A slow reader of the log is still waited for.
+    #[test]
+    fn the_log_is_read_to_its_end_before_it_is_judged() {
+        let path = local_stream(false);
+        let rt = InputRt::new(true, true);
+        let mut child = ffmpeg()
+            .args(["-i", path.to_str().unwrap(), "-map", "0:v:0", "-f", "null", "-"])
+            .args(["-map", "0:a:0?", "-f", "s16le", "tcp://127.0.0.1:9"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ffmpeg on the path");
+        let seen = Arc::new(AtomicBool::new(false));
+        let mark = seen.clone();
+        let (_, reader) = watch_log_noting(&rt, &mut child, move |line| {
+            if lacks_audio_stream(line) {
+                thread::sleep(Duration::from_millis(300));
+                mark.store(true, Ordering::Relaxed);
+            }
+        });
+        let _ = child.wait();
+        log_read_to_end(reader, Duration::from_secs(3));
+        let _ = std::fs::remove_file(&path);
+        assert!(seen.load(Ordering::Relaxed), "the refusal was judged before it was read");
     }
 
     #[test]
