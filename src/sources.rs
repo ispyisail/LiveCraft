@@ -141,6 +141,16 @@ pub enum InputPicture {
     Nv12(Arc<Nv12>),
 }
 
+impl InputPicture {
+    /// Bytes of picture data held.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Rgba(f) => f.data.len(),
+            Self::Nv12(n) => n.data.len(),
+        }
+    }
+}
+
 /// Running state of one input, shared with the mixer and the UI.
 pub struct InputRt {
     pub frame: Mutex<Option<InputPicture>>,
@@ -322,8 +332,11 @@ impl InputRt {
     /// The latest picture in the form it came in.
     pub fn latest_picture(&self) -> Option<InputPicture> {
         // A network input played by stream time shows the picture due now.
+        // Before the first picture reaches `P` there is none shown; then
+        // `frame` is only what the input was seeded with (a placeholder), as
+        // `publish` never writes it for a played-out input.
         if let Some(p) = &self.playout
-            && let Some(shown) = p.lock().unwrap().shown(playout::clock())
+            && let Some(shown) = Playout::locked(p, |p| p.shown(playout::clock()))
         {
             return Some(shown);
         }
@@ -376,7 +389,7 @@ impl InputRt {
 
     pub fn seq(&self) -> u64 {
         let own = self.seq.load(Ordering::Acquire);
-        own + self.playout.as_ref().map_or(0, |p| p.lock().unwrap().changes(playout::clock()))
+        own + self.playout.as_ref().map_or(0, |p| Playout::locked(p, |p| p.changes(playout::clock())))
     }
 
     pub fn peak(&self) -> f32 {
@@ -480,7 +493,7 @@ impl InputRt {
     pub fn publish(&self, f: Frame) -> Option<Frame> {
         self.last_pic_ms.store(clock_ms(), Ordering::Relaxed);
         if let Some(p) = &self.playout {
-            return p.lock().unwrap().picture(playout::clock(), InputPicture::Rgba(Arc::new(f)));
+            return Playout::locked(p, |p| p.picture(playout::clock(), InputPicture::Rgba(Arc::new(f))));
         }
         let old = self.frame.lock().unwrap().replace(InputPicture::Rgba(Arc::new(f)));
         self.seq.fetch_add(1, Ordering::Release);
@@ -502,7 +515,7 @@ impl InputRt {
         if let Some(p) = &self.playout {
             // The playout keeps RGBA buffers for reuse only; an NV12 one is
             // made anew, which costs an allocation, not a copy.
-            p.lock().unwrap().picture(playout::clock(), InputPicture::Nv12(Arc::new(n)));
+            Playout::locked(p, |p| p.picture(playout::clock(), InputPicture::Nv12(Arc::new(n))));
             return None;
         }
         let old = self.frame.lock().unwrap().replace(InputPicture::Nv12(Arc::new(n)));
@@ -1464,8 +1477,11 @@ fn run_capture_with(
         // muxing, which is what the play position steers by.
         let timed = rt.playout.is_some();
         if let Some(p) = &rt.playout {
-            p.lock().unwrap().reset();
-            rt.audio.as_ref().inspect(|r| r.clear());
+            // Together: the ring's counts and the playout's are one position.
+            Playout::locked(p, |p| p.reset());
+            if let Some(r) = &rt.audio {
+                r.clear();
+            }
         }
         let vf = if timed {
             let fit = format!("fps={fps}:start_time=0,{}", fit_scale(w, h, pipe));
@@ -1649,7 +1665,7 @@ pub(crate) fn pump_audio(rt: &InputRt, mut out: impl Read, session_stop: Option<
         }
         ring.push(&samples);
         if let Some(p) = &rt.playout {
-            p.lock().unwrap().sound(playout::clock(), ring.pushed());
+            Playout::locked(p, |p| p.sound(playout::clock(), ring.pushed()));
         }
     }
 }

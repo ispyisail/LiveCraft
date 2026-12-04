@@ -608,7 +608,8 @@ fn balance(b: f32) -> (f32, f32) {
 /// What to take from a network input's ring for the next block: the sound at
 /// the position its pictures are shown at (`playout`).
 pub(crate) fn timed_take(po: &Mutex<Playout>, ring: &Ring, drift: &mut Drift, late: f64) -> Take {
-    let behind = po.lock().unwrap().behind_at(playout::clock(), late, ring.left());
+    // Counters only under the lock; pictures let go of are dropped after it.
+    let behind = Playout::locked(po, |p| p.behind_at(playout::clock(), late, ring.left()));
     drift.take_timed(behind, FRAMES)
 }
 

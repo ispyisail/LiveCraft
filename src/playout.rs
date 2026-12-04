@@ -45,10 +45,18 @@ const GRACE: f64 = 3.0;
 /// A stream missing this long after the other one began is taken as absent.
 const ABSENT: f64 = 2.0;
 
-/// Seconds on our clock, the same for every input.
+/// Most bytes of pictures one input's queue holds: 160 MiB, a little over
+/// 19 pictures of 1080p (0.65 s at 30 fps). The default latency (0.45 s)
+/// plus the usual lump fits; a longer latency or a bigger picture does not,
+/// and then the oldest pictures not yet shown are dropped (the picture shown
+/// stays until `P` reaches the next one, the sound is untouched) rather than
+/// the memory growing to a gigabyte or more over several inputs.
+pub(crate) const QUEUE_BYTES: usize = 160 << 20;
+
+/// Seconds on our clock (`clock::now`), the same for every input and for
+/// the rest of the program.
 pub fn clock() -> f64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+    crate::clock::now() as f64 / crate::clock::NS as f64
 }
 
 /// What one stream's arrivals showed, a second at a time: the freshest
@@ -121,6 +129,15 @@ pub struct Playout {
     p: Option<f64>,
     at: f64,
     queue: VecDeque<(f64, InputPicture)>,
+    /// Bytes of picture data in `queue`.
+    bytes: usize,
+    /// `queue` is trimmed from the front above this many bytes.
+    cap: usize,
+    /// Pictures dropped for the cap, in all.
+    dropped: u64,
+    /// Pictures let go of, to be dropped by whoever called once the lock is
+    /// released (`locked`): freeing one is not for a critical section.
+    dead: Vec<InputPicture>,
     /// The picture at `P`, kept through a restart of the decoder.
     shown: Option<InputPicture>,
     changes: u64,
@@ -131,6 +148,10 @@ pub struct Playout {
 
 impl Playout {
     pub fn new(fps: u32, buffer_ms: u32) -> Self {
+        Self::with_cap(fps, buffer_ms, QUEUE_BYTES)
+    }
+
+    pub fn with_cap(fps: u32, buffer_ms: u32, cap: usize) -> Self {
         let floor = (buffer_ms as f64 / 1000.0).min(MOST);
         Self {
             fps: fps.max(1) as f64,
@@ -142,6 +163,10 @@ impl Playout {
             p: None,
             at: 0.0,
             queue: VecDeque::new(),
+            bytes: 0,
+            cap,
+            dropped: 0,
+            dead: Vec::new(),
             shown: None,
             changes: 0,
             spare: None,
@@ -150,12 +175,31 @@ impl Playout {
     }
 
     /// The decoder was started again: its stream time begins at zero.
+    /// The sound ring's counts must be reset with it (`Ring::clear`), or the
+    /// sound position is stale.
     pub fn reset(&mut self) {
+        let mut dead = std::mem::take(&mut self.dead);
+        dead.extend(self.queue.drain(..).map(|q| q.1));
         *self = Self {
             shown: self.shown.take(),
             changes: self.changes,
-            ..Self::new(self.fps as u32, (self.floor * 1000.0) as u32)
+            dropped: self.dropped,
+            dead,
+            ..Self::with_cap(self.fps as u32, (self.floor * 1000.0) as u32, self.cap)
         };
+    }
+
+    /// Runs `f` on the playout under its lock and drops what it let go of
+    /// after the lock is released, so the critical section is counters only
+    /// and neither side waits on a free.
+    pub fn locked<R>(po: &std::sync::Mutex<Self>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let (r, dead) = {
+            let mut g = po.lock().unwrap();
+            let r = f(&mut g);
+            (r, std::mem::take(&mut g.dead))
+        };
+        drop(dead);
+        r
     }
 
     /// The next picture arrived at `now` (seconds). Returns a buffer to reuse.
@@ -163,6 +207,7 @@ impl Playout {
         let at = self.pictures as f64 / self.fps;
         self.pictures += 1;
         self.v.note(now, at);
+        self.bytes += f.bytes();
         self.queue.push_back((at, f));
         self.advance(now);
         self.spare.take()
@@ -205,6 +250,18 @@ impl Playout {
     #[cfg(test)]
     pub fn queued(&self) -> usize {
         self.queue.len()
+    }
+
+    /// Pictures dropped for the byte cap so far.
+    #[cfg(test)]
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Bytes of pictures waiting.
+    #[cfg(test)]
+    pub fn queued_bytes(&self) -> usize {
+        self.bytes
     }
 
     /// Changes of the picture shown so far.
@@ -289,6 +346,13 @@ impl Playout {
         while self.queue.len() > 1 && self.queue[1].0 <= p {
             gone.extend(self.queue.pop_front().map(|q| q.1));
         }
+        // Over the cap: the oldest still to come go too, two always kept.
+        while self.queue.len() > 2 && self.bytes > self.cap {
+            let Some((_, f)) = self.queue.pop_front() else { break };
+            self.bytes -= f.bytes();
+            self.dropped += 1;
+            self.dead.push(f);
+        }
         if let Some(front) = self.queue.front().filter(|q| q.0 <= p)
             && !self.shown.as_ref().is_some_and(|s| same(s, &front.1))
         {
@@ -296,12 +360,15 @@ impl Playout {
             self.changes += 1;
         }
         // Reused only once nothing shows it: the mixer may still hold it.
-        let rgba = gone.into_iter().filter_map(|g| match g {
-            InputPicture::Rgba(f) => Some(f),
-            InputPicture::Nv12(_) => None,
-        });
-        if let Some(f) = rgba.into_iter().find_map(|g| Arc::try_unwrap(g).ok()) {
-            self.spare = Some(f);
+        for g in gone {
+            self.bytes -= g.bytes();
+            match g {
+                InputPicture::Rgba(a) if self.spare.is_none() => match Arc::try_unwrap(a) {
+                    Ok(f) => self.spare = Some(f),
+                    Err(a) => self.dead.push(InputPicture::Rgba(a)),
+                },
+                g => self.dead.push(g),
+            }
         }
     }
 }

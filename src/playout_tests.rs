@@ -178,3 +178,36 @@ fn lumpy_delivery_is_heard_in_step_without_cuts() {
         println!("{fps} fps skew {skew}: worst offset {worst:.4} s, speed {speed:.5}, latency {most_l:.3} s");
     }
 }
+
+/// Pictures that arrive faster than the position reaches them do not pile up
+/// past the byte cap: the oldest go, the newest stay, the sound is untouched.
+#[test]
+fn the_queue_stops_at_the_byte_cap_and_drops_the_oldest() {
+    let each = picture_n(0).bytes();
+    let mut po = Playout::with_cap(30, 0, each * 10);
+    let ring = Ring::new(2.5);
+    ring.push(&vec![0.0; AUDIO_RATE * 2]);
+    po.sound(1.0, ring.pushed());
+    // 100 pictures (3.3 s) all at once: far more than the cap.
+    for n in 0..100 {
+        po.picture(1.0, picture_n(n));
+        assert!(po.queued_bytes() <= each * 10, "{} bytes at picture {n}", po.queued_bytes());
+    }
+    assert!(po.queued() <= 10, "{} pictures", po.queued());
+    assert_eq!(po.queued_bytes(), po.queued() * each, "the count follows the queue");
+    assert!(po.dropped() > 0, "the cap was reached");
+    // What is left is the newest, and `locked` hands back what was let go.
+    assert!(po.behind(1.0, 0).is_some(), "the sound position is still there");
+    let m = std::sync::Mutex::new(po);
+    Playout::locked(&m, |p| p.behind(2.0, 0));
+    assert!(m.lock().unwrap().queued() <= 10);
+}
+
+/// With room enough nothing is dropped, so the cap leaves a normal latency alone.
+#[test]
+fn nothing_is_dropped_under_the_cap() {
+    let mut po = Playout::new(30, 0);
+    let (mut t, mut m) = (0.0, 0u64);
+    arrive(&mut po, &mut m, &mut t, 20.0, 0.1);
+    assert_eq!(po.dropped(), 0);
+}
