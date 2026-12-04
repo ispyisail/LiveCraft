@@ -1415,7 +1415,9 @@ fn run_camera(rt: &Arc<InputRt>, device: &str, mode: &str, w: usize, h: usize, f
     if !cfg!(windows) {
         return run_capture(rt, plain, w, h, fps, None);
     }
+    rt.set_status(t!("sources.reading_modes"));
     let modes = crate::capture_mode::modes(device);
+    rt.clear_status();
     if rt.stopped() {
         return;
     }

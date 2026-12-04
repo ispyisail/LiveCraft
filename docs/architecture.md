@@ -56,6 +56,7 @@ finished. Streams stop at once.
 | `nv12.rs` | Pictures as encoders take them: NV12 planes in BT.709, made on the card or the processor |
 | `sets.rs` | Virtual sets: built-in decors and camera moves; the mixer composes them |
 | `sources.rs`, `playback.rs`, `browser.rs`, `dvd.rs` | Where pictures and sound come from |
+| `capture_mode.rs` | The video modes a DirectShow camera lists (Windows only): which one to open at the show's size and rate, the picker's list, and the retry with no options |
 | `decode.rs` | Which files and streams the graphics card decodes |
 | `deinterlace.rs` | Deinterlacing cameras, streams and files: off, on, or only the pictures found or said to be interlaced |
 | `call.rs` | Video calls: the guest's link and page, and the call received in the windowless browser |

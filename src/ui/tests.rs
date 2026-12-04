@@ -1832,3 +1832,71 @@ fn a_card_shows_when_a_live_input_sends_no_pictures() {
     assert_eq!(net.no_signal_secs(), None);
     end(h);
 }
+
+/// A camera's video mode is picked from the list its device gave, with real
+/// clicks; the choice is saved with the input and the note says what was
+/// opened. The list is put in the cache by hand: no device is asked.
+#[cfg(windows)]
+#[test]
+fn a_camera_mode_is_picked_from_the_list_and_saved() {
+    let device = "Caméra d'essai pour le mode";
+    crate::capture_mode::seed(
+        device,
+        crate::capture_mode::parse_options(
+            "[dshow @ 0] pixel_format=yuyv422  min s=1280x720 fps=30 max s=1280x720 fps=30\n\
+             [dshow @ 0] pixel_format=yuyv422  min s=640x480 fps=30 max s=640x480 fps=30\n",
+        ),
+    );
+    let mut p = small_project();
+    p.inputs.push(Input::new(
+        100,
+        "Caméra",
+        Kind::Camera { device: device.into(), ptz_host: String::new(), mode: String::new() },
+    ));
+    let mut h = desk(p);
+    h.state_mut().editing = Some(100);
+    h.run_steps(3);
+    let mode = |h: &Harness<'static, App>| match project(h).inputs.iter().find(|i| i.id == 100).unwrap().kind
+    {
+        Kind::Camera { ref mode, .. } => mode.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(mode(&h), "", "automatic until one is picked");
+    let picker = h
+        .get_all_by_role(egui::accesskit::Role::ComboBox)
+        .find(|c| c.value().as_deref() == Some("Automatique"));
+    picker.expect("the mode picker").click();
+    h.run_steps(3);
+    h.get_by_label("640x480@30").click();
+    h.run_steps(3);
+    assert_eq!(mode(&h), "640x480@30");
+
+    // The input restarts on its choice and says what it opened; the show is
+    // 320x180, so this mode differs from it. A device that is not there
+    // refuses it, and then the note says the device's own mode was used.
+    let rt = h.state().engine.rt(100).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let note = loop {
+        if let Some(note) = rt.note() {
+            break note;
+        }
+        assert!(Instant::now() < deadline, "no note about the mode");
+        wait(&mut h, 20);
+    };
+    assert!(note.starts_with("Ouverte"), "{note}");
+    assert!(
+        note.contains("640x480 30 i/s") || note.contains("propre à l'appareil"),
+        "the note names the mode opened, or says it was refused: {note}"
+    );
+    // Whichever it is by now, the window shows it under the picker.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        wait(&mut h, 20);
+        let now = rt.note().unwrap_or_default();
+        if h.query_by_label(&now).is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the note is not shown under the picker: {now}");
+    }
+    end(h);
+}

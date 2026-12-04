@@ -160,6 +160,7 @@ LiveCraft runs on Windows, Linux and macOS. Capture goes through FFmpeg's own de
 | | Windows | Linux | macOS |
 | --- | --- | --- | --- |
 | Cameras | DirectShow | Video4Linux | AVFoundation |
+| Camera mode picker (size and rate) | DirectShow only | not offered | not offered |
 | Audio inputs | DirectShow | PulseAudio or PipeWire, else ALSA | AVFoundation |
 | Screen capture | every screen | the X display (`x11grab`) | the main screen |
 | System audio | output loopback | monitor of the default output | output loopback, macOS 14.6 and later |
