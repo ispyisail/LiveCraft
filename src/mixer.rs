@@ -1069,14 +1069,16 @@ impl Engine {
         }
     }
 
-    /// Whether a recording or stream takes the program as NV12.
-    fn nv12_wanted(&self) -> bool {
+    /// Whether a recording or stream, or one still ending, takes the program
+    /// as NV12.
+    pub(crate) fn nv12_wanted(&self) -> bool {
         self.recorders
             .lock()
             .unwrap()
             .iter()
             .chain(self.streamers.lock().unwrap().iter())
             .any(Encoder::takes_nv12)
+            || self.ending.lock().unwrap().list.iter().any(|e| e.encoder.takes_nv12())
     }
 
     fn publish_program(&self, m: &mut Mixer, out: Frame, nv: Option<Nv12>) {

@@ -62,6 +62,9 @@ pub struct Encoder {
     video: Option<SyncSender<(u64, Picture)>>,
     /// The pipe takes NV12 and ffmpeg is told so: see `Encoder::start_program`.
     nv12: bool,
+    /// NV12 pictures made here, kept to be written over once ffmpeg is done
+    /// with them: see `push_video`.
+    spare: Mutex<Vec<Arc<Nv12>>>,
     audio: Option<SyncSender<(u64, Vec<i16>)>>,
     writers: Option<(JoinHandle<Option<PictureTail>>, JoinHandle<Option<SoundTail>>)>,
     size: (usize, usize),
@@ -336,12 +339,15 @@ impl Encoder {
         Self::start_as(s, false)
     }
 
-    /// For the program's own recordings and streams, which are fed NV12
-    /// converted once on the card, where the others are fed RGBA and ffmpeg
-    /// converts each. Not for editing profiles, which convert in their own
-    /// way, nor for sizes the card cannot pack.
-    pub fn start_program(s: Spec) -> Result<Self, String> {
-        let nv12 = !is_editing(&s.codec) && nv12::fits(s.w, s.h);
+    /// For the program's own recordings and streams. Composed on the card
+    /// (`on_card`), they are fed NV12 converted once there, where the others
+    /// are fed RGBA and ffmpeg converts each. Composed on the processor they
+    /// are fed RGBA as well: converting here would only move the work from
+    /// ffmpeg onto the picture loop. Decided once, as the encoder starts, and
+    /// told to ffmpeg then. Not for editing profiles, which convert in their
+    /// own way, nor for sizes the card cannot pack.
+    pub fn start_program(s: Spec, on_card: bool) -> Result<Self, String> {
+        let nv12 = on_card && !is_editing(&s.codec) && nv12::fits(s.w, s.h);
         Self::start_as(s, nv12)
     }
 
@@ -546,6 +552,7 @@ impl Encoder {
         Ok(Self {
             video: Some(vtx),
             nv12,
+            spare: Mutex::default(),
             audio: Some(atx),
             writers: Some((picture_writer, sound)),
             size: (s.w, s.h),
@@ -587,9 +594,19 @@ impl Encoder {
         }
         if self.nv12 {
             // Not the usual way in, which is `push_nv12`: right, though slower.
-            let mut n = Nv12::new(0, 0);
+            let mut spare = self.spare.lock().unwrap();
+            spare.retain(|a| (a.w, a.h) == self.size);
+            let mut n = spare
+                .iter()
+                .position(|a| Arc::strong_count(a) == 1)
+                .and_then(|i| Arc::try_unwrap(spare.swap_remove(i)).ok())
+                .unwrap_or_else(|| Nv12::new(self.size.0, self.size.1));
             Nv12::from_rgba(&f, &mut n);
-            return self.send(Picture::Nv12(Arc::new(n)), at);
+            let n = Arc::new(n);
+            spare.push(n.clone());
+            spare.truncate(4);
+            drop(spare);
+            return self.send(Picture::Nv12(n), at);
         }
         self.send(Picture::Rgba(f), at);
     }
@@ -902,6 +919,7 @@ mod tests {
         Encoder {
             video: None,
             nv12: false,
+            spare: Mutex::default(),
             audio: None,
             writers: Some((pictures, sound)),
             size: (1920, 1080),

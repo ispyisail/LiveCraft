@@ -2,7 +2,7 @@
 //! something already running does nothing; a start that fails part way closes
 //! what it had opened; a stop never makes the window wait.
 
-use crate::engine::Engine;
+use crate::engine::{Compositor, Engine};
 use crate::model::*;
 use crate::netvideo::{Net, NetOut};
 use crate::output::{Encoder, Spec, Target};
@@ -122,6 +122,12 @@ impl Engine {
         !self.srt.lock().unwrap().is_empty()
     }
 
+    /// Whether the program is composed on the graphics card now. Decides the
+    /// pipe of an encoder starting: only from the card does NV12 come made.
+    fn composing_on_card(&self) -> bool {
+        matches!(*self.compositor.lock().unwrap(), Compositor::Gpu(_))
+    }
+
     pub fn is_replay(&self) -> bool {
         self.replay.lock().unwrap().started.is_some()
     }
@@ -132,6 +138,7 @@ impl Engine {
             return Ok(String::new());
         }
         let (w, h, fps) = self.format();
+        let on_card = self.composing_on_card();
         let cfgs = self.state.lock().unwrap().project.records.clone();
         let stamp = stamp();
         // Before anything starts, so that no recorder leaves a file behind for
@@ -153,17 +160,20 @@ impl Engine {
                 .to_string_lossy()
                 .into_owned();
             let opened = std::fs::create_dir_all(dir).map_err(|e| e.to_string()).and_then(|()| {
-                Encoder::start_program(Spec {
-                    label: t!("outputs.recording_n", n = n + 1),
-                    target: Target::File { path: path.clone(), split_minutes: cfg.split_minutes },
-                    codec: cfg.encoder().to_string(),
-                    w,
-                    h,
-                    fps,
-                    kbps: cfg.video_kbps,
-                    audio_kbps: cfg.audio_kbps,
-                    audio: cfg.audio,
-                })
+                Encoder::start_program(
+                    Spec {
+                        label: t!("outputs.recording_n", n = n + 1),
+                        target: Target::File { path: path.clone(), split_minutes: cfg.split_minutes },
+                        codec: cfg.encoder().to_string(),
+                        w,
+                        h,
+                        fps,
+                        kbps: cfg.video_kbps,
+                        audio_kbps: cfg.audio_kbps,
+                        audio: cfg.audio,
+                    },
+                    on_card,
+                )
             });
             match opened {
                 Ok(e) => started.push(e),
@@ -223,6 +233,7 @@ impl Engine {
             return Ok(0);
         }
         let (w, h, fps) = self.format();
+        let on_card = self.composing_on_card();
         let cfgs = self.state.lock().unwrap().project.streams.clone();
         let address = |c: &StreamCfg| {
             let base = c.url.trim().trim_end_matches('/');
@@ -249,9 +260,12 @@ impl Engine {
             audio: AudioPick::MASTER,
         };
         let label = t!("outputs.streaming_shared", count = shared.len());
-        let mut started = vec![Encoder::start_program(spec(label, shared, lead))?];
+        let mut started = vec![Encoder::start_program(spec(label, shared, lead), on_card)?];
         for (n, c) in ready.iter().enumerate().filter(|(n, c)| *n > 0 && !c.shared) {
-            match Encoder::start_program(spec(t!("outputs.streaming_n", n = n + 1), vec![address(c)], c)) {
+            match Encoder::start_program(
+                spec(t!("outputs.streaming_n", n = n + 1), vec![address(c)], c),
+                on_card,
+            ) {
                 Ok(e) => started.push(e),
                 Err(e) => {
                     finish_later(started, Duration::from_secs(3));
@@ -555,5 +569,60 @@ mod tests {
         engine.shutdown();
         let waited = handed.elapsed();
         assert!(waited >= patience - Duration::from_millis(300), "closing waited only {waited:?} for it");
+    }
+
+    fn program_spec() -> Spec {
+        Spec {
+            label: String::new(),
+            target: Target::File {
+                path: std::env::temp_dir().join("lc-pipe-test.mkv").to_string_lossy().into_owned(),
+                split_minutes: 0,
+            },
+            codec: "libx264".into(),
+            w: 640,
+            h: 360,
+            fps: 30,
+            kbps: 1000,
+            audio_kbps: 128,
+            audio: AudioPick::MASTER,
+        }
+    }
+
+    /// Composing on the processor, the picture loop would pay for the NV12
+    /// conversion that ffmpeg pays for otherwise: the pipe is RGBA then.
+    #[test]
+    fn an_encoder_started_while_composing_on_the_processor_gets_rgba() {
+        let enc = Encoder::start_program(program_spec(), false).unwrap();
+        assert!(!enc.takes_nv12());
+        enc.finish(Duration::from_secs(2));
+        let enc = Encoder::start_program(program_spec(), true).unwrap();
+        assert!(enc.takes_nv12());
+        enc.finish(Duration::from_secs(2));
+    }
+
+    /// The pipe follows what composes the program when the encoder starts.
+    #[test]
+    fn the_pipe_follows_the_compositor() {
+        let engine = Engine::start(Project::blank());
+        for (by, card) in [
+            (Compositor::Starting, false),
+            (Compositor::Cpu("off".into()), false),
+            (Compositor::Gpu("card".into()), true),
+        ] {
+            *engine.compositor.lock().unwrap() = by;
+            assert_eq!(engine.composing_on_card(), card);
+        }
+        engine.shutdown();
+    }
+
+    /// A recording that is ending still takes NV12 made on the card.
+    #[test]
+    fn an_ending_nv12_encoder_still_has_nv12_made() {
+        let engine = Engine::start(Project::blank());
+        assert!(!engine.nv12_wanted());
+        let enc = Encoder::start_program(program_spec(), true).unwrap();
+        engine.ending.lock().unwrap().end([(enc, None)], Duration::from_secs(5));
+        assert!(engine.nv12_wanted());
+        engine.shutdown();
     }
 }
