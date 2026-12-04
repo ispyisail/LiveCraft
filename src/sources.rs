@@ -2255,15 +2255,6 @@ mod tests {
         assert!(!lacks_audio_stream("  Stream #0:0: Video: h264, 1920x1080, 25 fps"));
     }
 
-    /// The tests that run ffmpeg skip without it, as on the CI runners.
-    fn have_ffmpeg() -> bool {
-        let found = ffmpeg().arg("-version").stdout(Stdio::null()).status().is_ok_and(|s| s.success());
-        if !found {
-            eprintln!("ignoré : pas de ffmpeg");
-        }
-        found
-    }
-
     /// A three-second test file with a picture and optionally a tone, made by
     /// ffmpeg. The input loop reads it as it would a network stream, and starts
     /// it again at its end.
