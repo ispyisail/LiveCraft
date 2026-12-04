@@ -253,7 +253,14 @@ const WINDOW: u32 = 50;
 /// then needs that margin, and easing it away would make it run dry again.
 const MEMORY: usize = 10;
 /// How strongly the speed follows the margin, per second: about a 40 s time
-/// constant. Fast enough to follow a device 300 ppm off, slow enough that the
+/// constant. The gains do not depend on how many windows the margin is the
+/// least of: a device sees the least of `MEMORY` of them, a network input
+/// played by stream time only the latest (`take_timed`), and both settle with
+/// this time constant. The longer memory only adds the delay of having to
+/// forget the old least: a step of 4000 frames in the position was worked off
+/// in 39 s with ten windows and in 31 s with one (at most 3 frames a block
+/// either way), and the lumpy 420 ms test kept the sound within 12.6 ms of the
+/// position with one window against 17.3 ms with ten. Fast enough to follow a device 300 ppm off, slow enough that the
 /// speed changes by a few dozen ppm at a time. A tone keeps its pitch, which a
 /// whole second taken a frame per block off (a thousandth) would not.
 const PULL: f64 = 0.05;
@@ -601,10 +608,11 @@ impl Drift {
                 // The position moves smoothly, so the distance to it is no
                 // burst to ride out: the latest window says where the sound is,
                 // not the least of the last ten seconds, which kept a step in
-                // the position (a skip) out of sight for ten seconds.
+                // the position (a skip) out of sight for ten seconds. `GAIN_P`
+                // and `GAIN_I` act the same on either (see `PULL`).
                 let old = self.lows.len().saturating_sub(1);
                 self.lows.drain(..old);
-                self.take((b + SPARE_TARGET) as usize + block, block, false)
+                self.take_at((b + SPARE_TARGET) as usize + block, block, false)
             }
             _ => Take { discard: 0, frames: 0, silence: block },
         }
@@ -635,6 +643,17 @@ impl Drift {
     /// streaming a recording faster than it plays does: that is sound still to
     /// come, like a file's, and none of it is cut.
     pub fn take(&mut self, queued: usize, block: usize, held: bool) -> Take {
+        // A Drift that served a network input played by stream time may be
+        // reused for a device: its clamp is the device's again, and what it
+        // had learnt beyond it is cut to it at once.
+        self.most = MOST_ADJUST;
+        self.rate = self.rate.clamp(-MOST_ADJUST, MOST_ADJUST);
+        self.adjust = self.adjust.clamp(-MOST_ADJUST, MOST_ADJUST);
+        self.take_at(queued, block, held)
+    }
+
+    /// `take` with the clamp as it is: `take_timed` has widened it.
+    fn take_at(&mut self, queued: usize, block: usize, held: bool) -> Take {
         let mut spare = queued as i64 - block as i64;
         let mut take = Take { discard: 0, frames: block, silence: 0 };
         self.speed = 1.0;
@@ -1489,9 +1508,6 @@ mod tests {
         assert_eq!(dry[WINDOW as usize - 1], Take { discard: 0, frames: 960 - margin, silence: margin });
     }
 
-    /// The speed moves a few dozen ppm at a time, never a frame per block for
-    /// a whole second: a microphone 300 ppm fast, delivering 10 ms at a time,
-    /// is followed within a minute and then kept to the margin.
     /// A stereo tone of `hz` as the source frames `0..frames`.
     fn tone_source(frames: usize, hz: f64) -> Vec<f32> {
         (0..frames * 2)
@@ -1559,6 +1575,9 @@ mod tests {
         assert!((0..2 * BLOCK).all(|j| (heard[j] - j as f32 * 1e-3).abs() < 1e-6), "{:?}", &heard[..4]);
     }
 
+    /// The speed moves a few dozen ppm at a time, never a frame per block for
+    /// a whole second: a microphone 300 ppm fast, delivering 10 ms at a time,
+    /// is followed within a minute and then kept to the margin.
     #[test]
     fn a_fast_device_is_followed_without_swinging() {
         let per_block = AUDIO_RATE as f64 * 1.0003 / 50.0;
@@ -1587,6 +1606,51 @@ mod tests {
         assert!(late.iter().all(|&e| (0..=40).contains(&e)), "{late:?}");
         let mean = late.iter().sum::<i64>() as f64 / late.len() as f64;
         assert!((mean - 14.4).abs() < 1.0, "{mean}");
+    }
+
+    /// The most frames one block's take differs from the block by, over
+    /// `blocks` blocks.
+    fn widest_take(d: &mut Drift, blocks: u32, mut take: impl FnMut(&mut Drift) -> Take) -> usize {
+        (0..blocks).map(|_| take(d).frames.abs_diff(BLOCK)).max().unwrap()
+    }
+
+    /// A Drift that served a network input played by stream time, then a
+    /// device, is held to the device's clamp: one frame per block, not three.
+    #[test]
+    fn a_drift_used_by_stream_time_then_by_a_device_has_the_devices_clamp() {
+        let wide = |d: &mut Drift| widest_take(d, 50 * 10, |d| d.take_timed(Some(4000), BLOCK));
+        let mut d = Drift::default();
+        assert_eq!(wide(&mut d), 3, "the timed clamp lets it take three frames");
+        assert_eq!(d.most, MOST_ADJUST_SMOOTH);
+        let normal = widest_take(&mut d, 50 * 10, |d| d.take(BLOCK + 4480, BLOCK, false));
+        assert_eq!(d.most, MOST_ADJUST);
+        assert!(normal <= 1, "a frame at most, took {normal}");
+    }
+
+    /// The play position of a network input skips ahead by 4000 frames (83 ms,
+    /// with its margin just under the 4800 at which sound is cut to it, as a latency change
+    /// does): the sound is then worked off at the most a block may take, and
+    /// must be back before the distance grows past the cut.
+    #[test]
+    fn a_step_in_the_position_is_worked_off_without_a_cut() {
+        let mut d = Drift::default();
+        let mut behind = 0i64;
+        let (mut worst, mut back_at) = (0i64, None);
+        for n in 0..50 * 90 {
+            if n == 50 * 20 {
+                behind += 4000;
+            }
+            let take = d.take_timed(Some(behind), BLOCK);
+            assert_eq!(take.discard, 0, "cut at block {n}, {behind} behind");
+            behind -= take.frames as i64 - BLOCK as i64 + take.silence as i64;
+            worst = worst.max(behind);
+            if n > 50 * 20 && back_at.is_none() && behind < SPARE_TARGET {
+                back_at = Some((n - 50 * 20) / 50);
+            }
+        }
+        println!("step: worst {worst} frames behind, back to the margin after {back_at:?} s");
+        assert!(worst < SPARE_CUT, "{worst}");
+        assert!(back_at.is_some_and(|s| s < 80), "{back_at:?}");
     }
 
     /// A sender streaming a recording runs ahead until its ring is full and
