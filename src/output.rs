@@ -1092,6 +1092,20 @@ mod tests {
         assert!(!is_cause("Conversion failed!"));
     }
 
+    /// The tests that start a real encoder skip without ffmpeg, as on the CI runners.
+    fn have_ffmpeg() -> bool {
+        let found = std::process::Command::new(crate::ffmpeg::program("ffmpeg"))
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !found {
+            eprintln!("ignoré : pas de ffmpeg");
+        }
+        found
+    }
+
     fn arguments(codec: &str, path: &str, split: u32) -> Vec<String> {
         let spec = Spec {
             label: String::new(),
@@ -1987,6 +2001,9 @@ mod tests {
     /// by their stamps, so the offset stays nil.
     #[test]
     fn lip_sync_holds_for_a_start_between_ticks() {
+        if !have_ffmpeg() {
+            return;
+        }
         let offsets = lip_sync_of("magicyuv", "mkv", &[13], 30, 1);
         assert!(offsets[0].abs() <= 1.0, "sound is {:.2} ms from its picture", offsets[0]);
     }
@@ -1996,6 +2013,9 @@ mod tests {
     /// there.
     #[test]
     fn a_stop_before_the_first_picture_ignores_later_pictures() {
+        if !have_ffmpeg() {
+            return;
+        }
         let path = std::env::temp_dir().join(format!("livecraft-stopfirst-{}.mkv", std::process::id()));
         let spec = Spec {
             label: "stopfirst".into(),
