@@ -457,6 +457,7 @@ settings.compose_on_gpu = Compose on the graphics card
 settings.compositor_starting = Starting…
 settings.on_gpu = On the graphics card: {name}
 settings.on_cpu = On the processor: {reason}
+settings.cpu_sizes = Outputs are then made at the project's size; only the graphics card makes them smaller.
 settings.gpu_try_again = Untick and tick the box again to try the card again.
 
 # src/ui/windows.rs

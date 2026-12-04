@@ -100,6 +100,10 @@ kept on one shared clock over long recordings, separate recordings per
 input, SRT output, the program with sound as an NDI or OMT source, fullscreen and external windows,
 multiview. New recordings and streams use the graphics card's H.264 encoder by default (NVENC, Quick Sync or
 AMF, the first that passes a test encode), and libx264 when none does. A saved project keeps the codec it had.
+Each recorder and stream destination can be smaller than the project (down to 360p, at its shape) and take a
+division of its frame rate (every second or third picture); streams of the same size, rate and bitrate share one
+encode. The smaller size is made on the graphics card; when the processor composes, outputs are made at the
+project's size, and only the frame rate division applies.
 
 **Show tools.** Instant replay with events and tags and marks that stay exact when frames are dropped, playlists, triggers, data sources from CSV,
 scripts, VISCA PTZ control, a telestrator, video delays that show an input again with its sound up to
