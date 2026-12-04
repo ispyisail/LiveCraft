@@ -111,6 +111,11 @@ impl ReplayClip {
     }
 }
 
+/// What `InputRt::matrix` holds: the log has not said yet, or BT.709, or BT.601.
+const MATRIX_UNKNOWN: u8 = 0;
+const MATRIX_BT709: u8 = 1;
+const MATRIX_BT601: u8 = 2;
+
 /// An input's latest picture, as its source made it. A decoder's ffmpeg pipes
 /// NV12 (see `Pipe`), which the mixer turns into RGBA where it is drawn:
 /// on the card, or once per picture on the processor. Everything else is RGBA.
@@ -123,8 +128,8 @@ pub enum InputPicture {
 /// Running state of one input, shared with the mixer and the UI.
 pub struct InputRt {
     pub frame: Mutex<Option<InputPicture>>,
-    /// The matrix the decoder's pictures are in, as 0 (not told yet), 1 for
-    /// BT.709 and 2 for BT.601: read from ffmpeg's log as it opens the source.
+    /// The matrix the decoder's pictures are in, as one of `MATRIX_*`: read
+    /// from ffmpeg's log as it opens the source.
     matrix: AtomicU8,
     /// The source's size as the log gave it, width and height in the two
     /// halves, 0 until it has.
@@ -186,7 +191,7 @@ impl InputRt {
     fn build(audio: Option<Ring>, playing: bool, call: Option<Arc<crate::call::CallLink>>) -> Arc<Self> {
         Arc::new(Self {
             frame: Mutex::new(None),
-            matrix: AtomicU8::new(0),
+            matrix: AtomicU8::new(MATRIX_UNKNOWN),
             source_size: AtomicU64::new(0),
             on_card: AtomicBool::new(ON_CARD.load(Ordering::Relaxed)),
             converted: Mutex::new(None),
@@ -248,13 +253,13 @@ impl InputRt {
 
     /// What the decoder said its pictures are in, once it has.
     pub(crate) fn set_matrix(&self, m: Matrix) {
-        self.matrix.store(if m == Matrix::Bt601 { 2 } else { 1 }, Ordering::Relaxed);
+        self.matrix.store(if m == Matrix::Bt601 { MATRIX_BT601 } else { MATRIX_BT709 }, Ordering::Relaxed);
     }
 
     /// The matrix to read the decoder's pictures in: what it said, and BT.709
     /// for the first pictures if its log is late.
     fn matrix(&self) -> Matrix {
-        if self.matrix.load(Ordering::Relaxed) == 2 { Matrix::Bt601 } else { Matrix::Bt709 }
+        if self.matrix.load(Ordering::Relaxed) == MATRIX_BT601 { Matrix::Bt601 } else { Matrix::Bt709 }
     }
 
     pub fn seq(&self) -> u64 {
@@ -432,13 +437,20 @@ pub(crate) enum Pipe {
 }
 
 /// Whether the mixer composes on the card, for inputs started before it
-/// has said otherwise: the card is wanted until the mixer finds it is not.
-static ON_CARD: AtomicBool = AtomicBool::new(true);
+/// has said otherwise: the processor is assumed until the mixer says it is
+/// the card (its first tick), so a PC with no card never pipes NV12. A live
+/// capture started on the assumption restarts then (see `run_capture`).
+static ON_CARD: AtomicBool = AtomicBool::new(false);
 
 /// The mixer's word on whether it composes on the card, for the inputs
 /// started from now on and (see `InputRt::on_card`) those running.
 pub(crate) fn composing_on_card(on: bool, rts: impl IntoIterator<Item = Arc<InputRt>>) {
     ON_CARD.store(on, Ordering::Relaxed);
+    tell_inputs(on, rts);
+}
+
+/// `composing_on_card` for the inputs alone, leaving what later ones start with.
+fn tell_inputs(on: bool, rts: impl IntoIterator<Item = Arc<InputRt>>) {
     for rt in rts {
         rt.on_card.store(on, Ordering::Relaxed);
     }
@@ -945,7 +957,7 @@ fn run_telestrator(rt: &InputRt, w: usize, h: usize) {
 pub(crate) fn watch_log(rt: &Arc<InputRt>, child: &mut Child) -> Arc<Mutex<String>> {
     let last = Arc::new(Mutex::new(String::new()));
     // A new process may open another source: its log says again.
-    rt.matrix.store(0, Ordering::Relaxed);
+    rt.matrix.store(MATRIX_UNKNOWN, Ordering::Relaxed);
     rt.source_size.store(0, Ordering::Relaxed);
     if let Some(err) = child.stderr.take() {
         let (rt, sink) = (rt.clone(), last.clone());
@@ -959,7 +971,7 @@ pub(crate) fn watch_log(rt: &Arc<InputRt>, child: &mut Child) -> Arc<Mutex<Strin
                 in_output |= line.starts_with("Output #");
                 // The first picture stream opened tells what the pipe's NV12 is in.
                 if !in_output
-                    && rt.matrix.load(Ordering::Relaxed) == 0
+                    && rt.matrix.load(Ordering::Relaxed) == MATRIX_UNKNOWN
                     && let Some(m) = Matrix::from_stream_line(&line)
                 {
                     rt.set_matrix(m);
@@ -1105,10 +1117,10 @@ pub(crate) fn run_capture(
     fps: u32,
     card: Option<Hardware>,
 ) {
-    let pipe = Pipe::live(rt.on_card.load(Ordering::Relaxed), w, h);
-    let size = pipe.bytes(w, h);
     let mut state = CardState::new(card.is_some());
     while !rt.stopped() {
+        let pipe = Pipe::live(rt.on_card.load(Ordering::Relaxed), w, h);
+        let size = pipe.bytes(w, h);
         let session_card = card.filter(|_| state.on_card);
         let mut cmd = ffmpeg();
         cmd.args(session_card.unwrap_or_default());
@@ -1153,7 +1165,7 @@ pub(crate) fn run_capture(
             });
         }
         let mut buf = Slot::new(pipe, w, h);
-        let mut got_any = false;
+        let (mut got_any, mut switched) = (false, false);
         while !rt.stopped() {
             if out.read_exact(&mut buf.bytes()[..size]).is_err() {
                 break;
@@ -1163,11 +1175,20 @@ pub(crate) fn run_capture(
                 rt.clear_status();
             }
             buf = buf.publish(rt, w, h);
+            // The mixer found the card after this started on RGBA: start
+            // again to pipe NV12, which is no loss of the source.
+            if pipe == Pipe::Rgba && Pipe::live(rt.on_card.load(Ordering::Relaxed), w, h) == Pipe::Nv12 {
+                switched = true;
+                break;
+            }
         }
         over.store(true, Ordering::Relaxed);
         rt.kill_children();
         if rt.stopped() {
             return;
+        }
+        if switched {
+            continue;
         }
         let stalled = stalled.is_some_and(|s| s.load(Ordering::Relaxed));
         let next = state.after(session_card.is_some(), got_any, stalled);
@@ -1267,6 +1288,14 @@ mod tests {
         found
     }
 
+    /// Has ffprobe's word on `file` in before it is played: a file starting
+    /// only waits a moment for it, and on a busy PC (the full test run) that
+    /// moment is too short, which leaves the picture as RGBA.
+    fn warm_look(file: &str) {
+        decode::ask_ahead(vec![file.to_string()]);
+        wait_for("ffprobe's word on the file", || decode::look(file).is_some());
+    }
+
     fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
         let until = Instant::now() + Duration::from_secs(20);
         while !done() {
@@ -1321,10 +1350,80 @@ mod tests {
         assert_eq!(Pipe::file(true, Some(&alpha), 640, 360), Pipe::Rgba);
         assert_eq!(Pipe::file(true, None, 640, 360), Pipe::Rgba, "unknown is safe");
         let rt = InputRt::new(false, true);
-        composing_on_card(false, [rt.clone()]);
+        tell_inputs(false, [rt.clone()]);
         assert!(!rt.on_card.load(Ordering::Relaxed));
-        composing_on_card(true, [rt.clone()]);
+        tell_inputs(true, [rt.clone()]);
         assert!(rt.on_card.load(Ordering::Relaxed));
+    }
+
+    /// A screen is RGB (`bgr0` from gdigrab): the scaler makes it YUV in
+    /// BT.601, which the reader must take it for even at 720 lines and up.
+    #[test]
+    fn an_rgb_live_source_keeps_its_colour_as_nv12() {
+        if !have_ffmpeg() {
+            return;
+        }
+        for colour in ["0xBF4020", "red", "0x2080E0"] {
+            let rt = InputRt::new(false, true);
+            rt.on_card.store(true, Ordering::Relaxed);
+            let worker = rt.clone();
+            let args = ["-f", "lavfi", "-i", &format!("color=c={colour}:s=1280x720:r=30,format=bgr0")];
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            thread::spawn(move || run_capture(&worker, args, 640, 360, 30, None));
+            wait_for("pictures from the capture", || rt.seq() >= 3);
+            let Some(InputPicture::Nv12(n)) = rt.latest_picture() else { panic!("not NV12") };
+            assert_eq!(n.matrix, Matrix::Bt601, "{colour}: RGB comes out of the scaler in BT.601");
+            let rgba = rt.rgba_of(&n);
+            let mid = (180 * 640 + 320) * 4;
+            let want = {
+                // What the same colour is as RGBA, from the RGBA chain.
+                let rt = InputRt::new(false, true);
+                let worker = rt.clone();
+                let args = ["-f", "lavfi", "-i", &format!("color=c={colour}:s=1280x720:r=30,format=bgr0")];
+                let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+                thread::spawn(move || run_capture(&worker, args, 640, 360, 30, None));
+                wait_for("pictures from the RGBA chain", || rt.seq() >= 3);
+                let f = rt.latest().unwrap();
+                rt.shutdown();
+                f.data[mid..mid + 3].to_vec()
+            };
+            for (got, want) in rgba.data[mid..mid + 3].iter().zip(&want) {
+                assert!(
+                    (*got as i32 - *want as i32).abs() <= 4,
+                    "{colour}: {:?} for {want:?}",
+                    &rgba.data[mid..mid + 3]
+                );
+            }
+            rt.shutdown();
+        }
+    }
+
+    /// A capture started before the mixer said it composes on the card is
+    /// piped as RGBA, and starts again as NV12 when it does.
+    #[test]
+    fn a_capture_started_before_the_card_is_known_switches_to_nv12() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let rt = InputRt::new(false, true);
+        rt.on_card.store(false, Ordering::Relaxed);
+        let worker = rt.clone();
+        let args = ["-f", "lavfi", "-i", "testsrc2=s=640x360:r=30"];
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        thread::spawn(move || run_capture(&worker, args, 640, 360, 30, None));
+        wait_for("pictures from the capture", || rt.seq() >= 3);
+        assert!(matches!(rt.latest_picture(), Some(InputPicture::Rgba(_))), "no card: RGBA");
+        let launches = rt.launches.load(Ordering::Relaxed);
+        tell_inputs(true, [rt.clone()]);
+        wait_for("NV12 after the card is found", || {
+            matches!(rt.latest_picture(), Some(InputPicture::Nv12(_)))
+        });
+        assert_eq!(rt.launches.load(Ordering::Relaxed), launches + 1, "restarted once");
+        // And once on NV12 it is left alone.
+        let seq = rt.seq();
+        wait_for("more pictures", || rt.seq() >= seq + 10);
+        assert_eq!(rt.launches.load(Ordering::Relaxed), launches + 1);
+        rt.shutdown();
     }
 
     /// A 4:3 picture in a 16:9 output has see-through bars on NV12 as it has
@@ -1344,6 +1443,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(made.status.success());
+        warm_look(&file);
         let (w, h) = (640, 360);
         // The columns left clear in the middle row.
         let clear =
@@ -1404,6 +1504,9 @@ mod tests {
             "640x360",
             &["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"],
         );
+        for f in [&plain, &boxed, &alpha] {
+            warm_look(f);
+        }
         let pipe = |file: &str| {
             playback::Spec::file(file.to_string(), false, 0, 0, 1.0, false).pipe_for_test(true, 640, 360)
         };

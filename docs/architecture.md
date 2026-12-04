@@ -80,6 +80,11 @@ Only pictures needed in memory come back: the output, for the encoders and the w
 while the preview is composed, and is collected before the outputs need it. Blurs and sharpening stay
 on the processor. Both sides do the same arithmetic, and `mixer_gpu_tests.rs` checks that they agree.
 
+On the card, a decoder's ffmpeg pipes NV12 (1.5 bytes a pixel, no conversion in ffmpeg) and the card makes
+the RGBA where it draws; on the processor, or before the mixer has said it composes on the card, inputs pipe
+RGBA as before. A live capture started on the processor restarts once when the card turns out to be in use.
+Pictures with alpha stay RGBA.
+
 ## Doing less
 
 - A picture is only redone when something in it changed, tracked by a fingerprint per input.
@@ -88,6 +93,7 @@ on the processor. Both sides do the same arithmetic, and `mixer_gpu_tests.rs` ch
 - Big buffers are reused, because fresh memory costs more than the work done on it.
 - A LUT is reduced to fit the processor's fast memory and applied without branches.
 - On the graphics card, pictures and the buffers bringing them back are reused the same way.
+- Decoded pictures reach the card as NV12, a third of RGBA's bytes, and ffmpeg skips its conversion to RGBA.
 - Files heavier than 1080p60 and network streams are decoded by the graphics card (D3D11). Smaller
   files stay in software, where they start and seek half a second sooner. A card that fails to open,
   ends a file early or goes quiet on a stream hands over to software, which carries on from the same
