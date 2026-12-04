@@ -68,6 +68,8 @@ are decoded by the graphics card, with software taking over by itself if the car
 
 One list of named functions sits behind the buttons, shortcuts, triggers, scripts and remote control.
 The HTTP and TCP interfaces use the published function names, so existing control surfaces can connect.
+Scripts are written as lines of function calls or in [Rhai](https://rhai.rs), chosen per script in the
+settings.
 
 ## Features
 

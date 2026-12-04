@@ -7,7 +7,7 @@ use crate::functions::Args;
 use crate::model::{Script, ScriptLanguage};
 use rhai::{Array, Dynamic, EvalAltResult, ImmutableString, Map, Position};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,9 +21,22 @@ const MAX_STRING_BYTES: usize = 1_000_000;
 const MAX_ITEMS: usize = 10_000;
 const MAX_EXPR_DEPTH: usize = 64;
 const MAX_FN_EXPR_DEPTH: usize = 32;
+/// Each container is bounded alone, but 10 000 arrays of 10 000 are gigabytes, and
+/// Rhai checks a nested one only as it is built, not as it is filled in place. So
+/// the work between two sleeps is bounded: every push costs at least one operation,
+/// so this is also a ceiling on what a script can add to memory in one slice.
+/// A script that waits (a show is mostly waiting) never meets it.
+const MAX_OPS_PER_SLICE: u64 = 200_000;
 
 /// How often `sleep` looks at the stop request.
 const SLEEP_SLICE: Duration = Duration::from_millis(10);
+
+/// The operations counted so far, and where the current slice of work began.
+#[derive(Default)]
+struct Work {
+    now: AtomicU64,
+    slice_start: AtomicU64,
+}
 
 /// What a script does to end quietly: a stop, not a failure.
 fn terminated() -> Fail {
@@ -52,9 +65,38 @@ fn describe(error: &rhai::ParseError) -> String {
     }
 }
 
-/// Whether a Rhai script compiles, without running anything. The editor calls this
-/// on every change: a raw engine has no packages to register, so it costs next to nothing.
+/// Whether a Rhai script compiles, without running anything. The editor asks on every
+/// frame, so the answer is kept by the hash of the code (and the language of the
+/// message): only a change to the text compiles again.
 pub fn check(code: &str) -> Result<(), String> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    // More than a project has scripts; emptied when full so it can never grow.
+    const KEPT: usize = 64;
+    thread_local! {
+        static ANSWERS: RefCell<HashMap<u64, Result<(), String>>> = RefCell::new(HashMap::new());
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    code.hash(&mut hasher);
+    crate::i18n::language().code().hash(&mut hasher);
+    let key = hasher.finish();
+    if let Some(known) = ANSWERS.with(|a| a.borrow().get(&key).cloned()) {
+        return known;
+    }
+    let answer = compile_check(code);
+    ANSWERS.with(|a| {
+        let mut a = a.borrow_mut();
+        if a.len() >= KEPT {
+            a.clear();
+        }
+        a.insert(key, answer.clone());
+    });
+    answer
+}
+
+/// A raw engine has no packages to register, so this costs next to nothing.
+fn compile_check(code: &str) -> Result<(), String> {
     let mut engine = rhai::Engine::new_raw();
     limited(&mut engine);
     engine.compile(code).map(|_| ()).map_err(|e| describe(&e))
@@ -98,12 +140,25 @@ fn build(desk: &Arc<Engine>, started_at: u64) -> rhai::Engine {
     let mut rhai = rhai::Engine::new();
     limited(&mut rhai);
 
-    // Checked at every operation, so a `loop {}` can be stopped too.
-    let d = desk.clone();
-    rhai.on_progress(move |_| stopped(&d, started_at).then_some(Dynamic::UNIT));
+    // Checked at every operation, so a `loop {}` can be stopped too. A stop ends
+    // the script with a unit; running out of work ends it with the reason.
+    let work = Arc::new(Work::default());
+    let (d, w) = (desk.clone(), work.clone());
+    rhai.on_progress(move |ops| {
+        if stopped(&d, started_at) {
+            return Some(Dynamic::UNIT);
+        }
+        w.now.store(ops, Ordering::Relaxed);
+        (ops.saturating_sub(w.slice_start.load(Ordering::Relaxed)) > MAX_OPS_PER_SLICE)
+            .then(|| Dynamic::from(t!("script.too_much_work")))
+    });
 
-    let d = desk.clone();
+    let (d, w) = (desk.clone(), work);
     rhai.register_fn("sleep", move |ms: i64| -> Result<(), Fail> {
+        // A real pause starts a new slice; `sleep(0)` in a loop would not be a pause.
+        if ms > 0 {
+            w.slice_start.store(w.now.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         let end = Instant::now() + Duration::from_millis(ms.max(0) as u64);
         while Instant::now() < end {
             if stopped(&d, started_at) {
@@ -181,7 +236,8 @@ fn build(desk: &Arc<Engine>, started_at: u64) -> rhai::Engine {
     let d = desk.clone();
     rhai.register_fn("overlay", move |n: i64| -> Result<ImmutableString, Fail> {
         let s = d.state.lock().unwrap();
-        let slot = usize::try_from(n - 1).ok().filter(|i| *i < s.project.overlays.len());
+        let slot =
+            n.checked_sub(1).and_then(|i| usize::try_from(i).ok()).filter(|i| *i < s.project.overlays.len());
         let slot = slot.ok_or_else(|| failure(t!("functions.unknown_channel")))?;
         Ok(name_of(&s, s.project.overlays[slot]))
     });
@@ -213,7 +269,7 @@ impl Engine {
     /// not compile is refused here, so the caller sees the error with its line.
     pub fn start_script(self: &Arc<Self>, script: &Script) -> Result<(), String> {
         match script.language {
-            ScriptLanguage::Lines => self.run_script(script.code.clone()),
+            ScriptLanguage::LineFormat => self.run_script(script.code.clone()),
             ScriptLanguage::Rhai => {
                 self.start_rhai(script)?;
             }
@@ -229,7 +285,11 @@ impl Engine {
         Ok(thread::spawn(move || match rhai.run_ast(&ast) {
             Ok(()) => {}
             // A stop is what was asked for.
-            Err(e) if matches!(*e, EvalAltResult::ErrorTerminated(..)) => {}
+            Err(e) if matches!(&*e, EvalAltResult::ErrorTerminated(why, _) if why.is_unit()) => {}
+            Err(e) if matches!(&*e, EvalAltResult::ErrorTerminated(..)) => {
+                let EvalAltResult::ErrorTerminated(why, _) = *e else { unreachable!() };
+                desk.report_script_error(format!("{name}: {why}"));
+            }
             Err(e) => desk.report_script_error(format!("{name}: {e}")),
         }))
     }
@@ -286,7 +346,7 @@ mod tests {
     #[test]
     fn a_project_saved_before_languages_loads_as_the_line_format_and_runs() {
         let old: Script = serde_json::from_str(r#"{"name":"vieux","code":"CutDirect Input=2"}"#).unwrap();
-        assert_eq!(old.language, ScriptLanguage::Lines);
+        assert_eq!(old.language, ScriptLanguage::LineFormat);
         let desk = desk();
         desk.start_script(&old).unwrap();
         let end = Instant::now() + Duration::from_secs(5);
@@ -433,7 +493,8 @@ mod tests {
         let desk = desk();
         for code in ["loop { }", "sleep(60000)", "while true { let x = 1; }"] {
             let h = desk.start_rhai(&rhai_script(code)).unwrap();
-            thread::sleep(Duration::from_millis(100));
+            // Short, as a loop with no pause ends by itself once its slice of work is used.
+            thread::sleep(Duration::from_millis(20));
             assert!(!h.is_finished(), "{code}");
             let began = Instant::now();
             desk.call("ScriptStopAll", &Args::new()).unwrap();
@@ -467,5 +528,37 @@ mod tests {
             assert!(run_fails(&desk, code), "{code}");
         }
         desk.shutdown();
+    }
+
+    /// Each container is bounded, but nested ones are bounded only one at a time:
+    /// 10 000 arrays of 10 000 would take gigabytes. The work a script may do
+    /// between two sleeps is bounded instead.
+    #[test]
+    fn nested_containers_cannot_reach_gigabytes() {
+        let desk = desk();
+        let code = "let a = []; for i in 0..10000 { a.push([]); }                     for i in 0..10000 { for j in 0..10000 { a[i].push(j); } }";
+        let began = Instant::now();
+        assert!(run_fails(&desk, code));
+        assert!(began.elapsed() < Duration::from_secs(5), "took {:?}", began.elapsed());
+        assert!(error_of(&desk).contains("Trop de travail"), "{}", error_of(&desk));
+        desk.shutdown();
+    }
+
+    #[test]
+    fn a_long_show_with_pauses_is_not_cut_short() {
+        let desk = desk();
+        // Far more work in total than one slice allows, but paused between slices.
+        let code = "for i in 0..20 { let a = []; for j in 0..5000 { a.push(j); } sleep(1); }";
+        assert!(!run_fails(&desk, code), "{}", error_of(&desk));
+        desk.shutdown();
+    }
+
+    #[test]
+    fn the_editor_check_follows_the_code_it_kept() {
+        let bad = "let z = ;";
+        let first = check(bad).unwrap_err();
+        assert_eq!(check(bad).unwrap_err(), first, "the same answer from the kept one");
+        assert!(check("let z = 1;").is_ok());
+        assert!(check(bad).is_err(), "the first answer is still right for the first text");
     }
 }

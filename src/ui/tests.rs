@@ -529,12 +529,12 @@ fn a_script_is_switched_to_rhai_in_the_settings_and_shows_its_error() {
     let lines = |name: &str, code: &str| Script {
         name: name.into(),
         code: code.into(),
-        language: ScriptLanguage::Lines,
+        language: ScriptLanguage::LineFormat,
     };
     p.scripts = vec![lines("Premier", "let b = ;"), lines("Second", "Cut")];
     let mut h = desk(p);
     h.state_mut().settings_open = true;
-    h.state_mut().settings_tab = 7;
+    h.state_mut().settings_tab = settings::TAB_SCRIPTS;
     h.run_steps(3);
     assert_eq!(
         h.query_all_by_label_contains("colonne 9").count(),
@@ -546,7 +546,7 @@ fn a_script_is_switched_to_rhai_in_the_settings_and_shows_its_error() {
     click(&mut h, "Rhai");
     let scripts = project(&h).scripts;
     assert_eq!(scripts[0].language, ScriptLanguage::Rhai);
-    assert_eq!(scripts[1].language, ScriptLanguage::Lines, "each script has its own choice");
+    assert_eq!(scripts[1].language, ScriptLanguage::LineFormat, "each script has its own choice");
     assert_eq!(
         h.query_all_by_label_contains("ligne 1, colonne 9").count(),
         1,

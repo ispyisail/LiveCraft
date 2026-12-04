@@ -3,6 +3,9 @@
 use super::*;
 use crate::api::{HTTP_PORT, TCP_PORT};
 
+/// The Scripts tab's place in `tabs()`, for the match below and the interface tests.
+pub(super) const TAB_SCRIPTS: usize = 7;
+
 fn tabs() -> [&'static str; 11] {
     [
         t!("settings.tab.format"),
@@ -59,7 +62,7 @@ impl App {
                             4 => self.tab_streaming(ui, &mut p),
                             5 => self.tab_audio_devices(ui, &mut p),
                             6 => tab_shortcuts(ui, &mut p),
-                            7 => self.tab_scripts(ui, &mut p),
+                            TAB_SCRIPTS => self.tab_scripts(ui, &mut p),
                             8 => tab_data(ui, &mut p),
                             9 => self.tab_remote(ui),
                             _ => self.tab_about(ui, &p),
@@ -383,9 +386,11 @@ impl App {
 
     fn tab_scripts(&mut self, ui: &mut egui::Ui, p: &mut Project) {
         ui.label(
-            RichText::new(
-                "API.Function(\"Fade\",Input:=\"1\",Duration:=1000), Sleep(1000), For/Next, Do/Loop. Rhai: cut(\"Camera\"), fade(1000), if program() == \"Stage\" { ... }",
-            )
+            RichText::new(t!(
+                "settings.script_hint",
+                lines = "API.Function(\"Fade\",Input:=\"1\",Duration:=1000), Sleep(1000), For/Next, Do/Loop",
+                rhai = "cut(\"Camera\"), fade(1000), if program() == \"Stage\" { ... }"
+            ))
             .small()
             .color(DIM),
         );
@@ -402,14 +407,14 @@ impl App {
                         remove = Some(n);
                     }
                     let label = |l| match l {
-                        ScriptLanguage::Lines => t!("settings.language_lines"),
+                        ScriptLanguage::LineFormat => t!("settings.language_lines"),
                         ScriptLanguage::Rhai => t!("settings.language_rhai"),
                     };
                     ui.label(RichText::new(t!("settings.script_language")).small().color(DIM));
                     egui::ComboBox::from_id_salt(("script_language", n))
                         .selected_text(label(s.language))
                         .show_ui(ui, |ui| {
-                            for l in [ScriptLanguage::Lines, ScriptLanguage::Rhai] {
+                            for l in [ScriptLanguage::LineFormat, ScriptLanguage::Rhai] {
                                 ui.selectable_value(&mut s.language, l, label(l));
                             }
                         });
@@ -436,7 +441,7 @@ impl App {
         ui.horizontal(|ui| {
             if ui.button(t!("settings.add_script")).clicked() {
                 let name = t!("settings.script_n", n = p.scripts.len() + 1);
-                p.scripts.push(Script { name, code: String::new(), language: ScriptLanguage::Lines });
+                p.scripts.push(Script { name, code: String::new(), language: ScriptLanguage::LineFormat });
             }
             if ui.button(t!("settings.stop_all")).clicked() {
                 self.call("ScriptStopAll", &Args::new());
