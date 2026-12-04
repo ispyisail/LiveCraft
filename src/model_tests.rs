@@ -48,13 +48,13 @@ fn deinterlacing_is_saved_and_only_sources_that_have_it_offer_it() {
     assert_eq!(back.inputs[0].deinterlace, Deinterlace::On);
     let kind = Kind::Camera { device: "x".into(), ptz_host: String::new(), mode: String::new() };
     let before = Input::new(1, "A", kind);
-    assert_eq!(before.deinterlace, Deinterlace::Auto);
+    assert_eq!(before.deinterlace, Deinterlace::Off, "a new camera starts Off: Auto costs it a quarter core");
     let mut after = before.clone();
-    after.deinterlace = Deinterlace::Off;
+    after.deinterlace = Deinterlace::Auto;
     // An editor writes it back.
     let mut current = before.clone();
     current.merge_changes(&before, after);
-    assert_eq!(current.deinterlace, Deinterlace::Off);
+    assert_eq!(current.deinterlace, Deinterlace::Auto);
     assert!(before.kind.can_deinterlace());
     for k in [Kind::Bars, Kind::Screen, Kind::Clock, Kind::Ndi { source: String::new() }] {
         assert!(!k.can_deinterlace(), "{k:?}");
