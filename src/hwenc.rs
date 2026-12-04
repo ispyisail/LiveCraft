@@ -216,7 +216,50 @@ fn probe() -> Detected {
     Detected::new(results, listed.len())
 }
 
-static FOUND: Mutex<Option<Detected>> = Mutex::new(None);
+/// What is known, and whether tries are running to know more.
+struct State {
+    found: Option<Detected>,
+    probing: bool,
+}
+
+/// The answer of the tries. Nobody holds this while they run: it is only taken
+/// to look or to set the answer, so an output that starts meanwhile is not
+/// kept waiting by it.
+struct Cache(Mutex<State>);
+
+impl Cache {
+    const fn new() -> Self {
+        Self(Mutex::new(State { found: None, probing: false }))
+    }
+
+    /// Gives `f` what is known: nothing before the first tries are done, and
+    /// the last answer while a stale one is tried again. Starts the tries on
+    /// another thread when nobody has, and never waits for them.
+    fn get<R>(&'static self, tries: fn() -> Detected, f: impl FnOnce(Option<&Detected>) -> R) -> R {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.probing && state.found.as_ref().is_none_or(Detected::stale) {
+            state.probing = true;
+            thread::spawn(move || {
+                // A panic must not leave `probing` set: nobody would try again.
+                let done = std::panic::catch_unwind(tries).ok();
+                let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                state.probing = false;
+                if done.is_some() {
+                    state.found = done;
+                }
+            });
+        }
+        f(state.found.as_ref())
+    }
+
+    /// Whether tries are running, for tests.
+    #[cfg(test)]
+    fn probing(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).probing
+    }
+}
+
+static FOUND: Cache = Cache::new();
 
 /// Encoders that failed to start lately, and when.
 static RESTING: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
@@ -233,37 +276,34 @@ pub fn rest(codec: &str) {
     RESTING.lock().unwrap_or_else(|e| e.into_inner()).push((codec.to_string(), Instant::now()));
 }
 
-/// Tries the encoders when nobody has yet, and holds every other caller until
-/// that is done, as they would only start the same tries again.
-fn detected<R>(f: impl FnOnce(&Detected) -> R) -> R {
-    let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
-    if found.as_ref().is_none_or(Detected::stale) {
-        *found = Some(probe());
-    }
-    f(found.as_ref().expect("just set"))
+/// What is known of the encoders here, starting the tries if nobody has. It
+/// returns at once, with `None` while the first tries run.
+fn detected<R>(f: impl FnOnce(Option<&Detected>) -> R) -> R {
+    FOUND.get(probe, f)
 }
 
 /// Tries the encoders in the background, so that the first output does not
 /// wait for them. Call it once ffmpeg is known to be there.
 pub fn start_probe() {
-    thread::spawn(|| detected(|_| ()));
+    detected(|_| ());
 }
 
 /// The encoder to start for `codec`: itself, or for `AUTO` the best working
-/// hardware encoder, else libx264. The first call may wait for the tries.
+/// hardware encoder, else libx264. It never waits: an output that starts
+/// while the tries still run gets libx264, as the next one will not.
 pub fn resolve(codec: &str) -> String {
     if codec != AUTO {
         return codec.to_string();
     }
     let resting = resting();
-    detected(|d| choose(codec, d.best(&resting)))
+    detected(|d| choose(codec, d.and_then(|d| d.best(&resting))))
 }
 
 /// What `resolve(AUTO)` would give, if the tries are done: for showing, so it
-/// never waits.
+/// never starts them.
 pub fn resolved_if_known() -> Option<String> {
-    let found = FOUND.try_lock().ok()?;
-    let d = found.as_ref()?;
+    let state = FOUND.0.lock().unwrap_or_else(|e| e.into_inner());
+    let d = state.found.as_ref()?;
     Some(choose(AUTO, d.best(&resting())))
 }
 
@@ -282,7 +322,8 @@ pub fn short_name(codec: &str) -> &'static str {
         "h264_nvenc" | "hevc_nvenc" | "av1_nvenc" => "NVENC",
         "h264_amf" | "hevc_amf" => "AMF",
         "h264_qsv" | "hevc_qsv" => "Quick Sync",
-        _ => "x264 (CPU)",
+        // Shown inside parentheses ("Automatic (x264, CPU)"): none of its own.
+        _ => "x264, CPU",
     }
 }
 
@@ -310,36 +351,66 @@ pub fn is_encoder_fault(line: &str) -> bool {
     failed && hardware && !blames_destination(line)
 }
 
-/// Whether the line blames the destination (a server, a folder) rather than
-/// the encoder, for an early end nothing else explains.
+/// Whether the line is printed under a hardware encoder's own tag, as in
+/// "[h264_nvenc @ ...]" or "[vost#0:0/h264_nvenc @ ...]".
+fn under_encoder_tag(l: &str) -> bool {
+    let Some(tag) = l.strip_prefix('[').and_then(|rest| rest.split_once(']')).map(|(tag, _)| tag) else {
+        return false;
+    };
+    ["nvenc", "amf", "qsv"].iter().any(|w| tag.contains(w))
+}
+
+/// Whether the line blames the destination (a server, a folder, a full disk)
+/// rather than the encoder, for an early end nothing else explains.
 pub fn blames_destination(line: &str) -> bool {
     let l = line.to_lowercase();
-    [
+    let words = [
         "connection",
         "refused",
         "timed out",
         "rtmp",
         "tcp",
+        // The file cannot be made or written, whatever the encoder does.
         "no such file",
         "permission denied",
+        "access is denied",
+        "no space left",
+        "not enough space",
+        "disk quota exceeded",
+        "read-only file system",
+        "file name too long",
+        "is a directory",
         "server returned",
         "write header",
         "i/o error",
-        "invalid argument",
         // A packet the muxer could not write went nowhere: the encoder had
         // made it. A receiver that goes away says only this, with a socket
         // error number such as -10054 (connection reset) on Windows.
         "submitting a packet to the muxer",
-    ]
-    .iter()
-    .any(|w| l.contains(w))
+    ];
+    if words.iter().any(|w| l.contains(w)) {
+        return true;
+    }
+    // On its own "Invalid argument" is a bad address or path. Under the
+    // encoder's tag ("Error while opening encoder ... Invalid argument") it is
+    // an option the card refuses, which is the encoder's.
+    l.contains("invalid argument") && !under_encoder_tag(&l)
 }
 
-/// The hardware encoder that works here, for the test that wants to see it work.
+/// The hardware encoder that works here, for the test that wants to see it
+/// work: waits for the tries, which `detected` does not.
 #[cfg(test)]
 fn real_encoder() -> Option<String> {
-    let resting = resting();
-    detected(|d| d.best(&resting).map(str::to_string))
+    let until = Instant::now() + Duration::from_secs(120);
+    loop {
+        let resting = resting();
+        let known = detected(|d| d.map(|d| d.best(&resting).map(str::to_string)));
+        if let Some(best) = known {
+            return best;
+        }
+        assert!(Instant::now() < until, "the tries for a hardware encoder did not end");
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// For a command that wants the encoder arguments appended: used by tests.
@@ -606,9 +677,93 @@ mod tests {
     }
 
     #[test]
+    fn an_encoder_that_refuses_an_option_is_the_encoders_fault_not_the_destinations() {
+        // A recording-only option the card refuses: the probe, which encodes
+        // with stream arguments only, never meets it.
+        for line in [
+            "[vost#0:0/h264_nvenc @ 0000021] [enc:h264_nvenc @ 0000022] Error while opening encoder: Invalid argument",
+            "[h264_nvenc @ 0000021] Error while opening encoder - maybe incorrect parameters. Invalid argument",
+            "[h264_amf @ 0000] Failed to open the encoder: Invalid argument",
+        ] {
+            assert!(is_encoder_fault(line), "{line}");
+            assert!(!blames_destination(line), "{line}");
+        }
+        // Without the encoder's tag it is an address or a path that is wrong.
+        for line in ["rtmp://live.example/app: Invalid argument", "out.mp4: Invalid argument"] {
+            assert!(blames_destination(line), "{line}");
+            assert!(!is_encoder_fault(line), "{line}");
+        }
+        // A muxer error under the encoder's tag is still the destination's.
+        let muxer = "[vost#0:0/h264_nvenc @ 0000] Error submitting a packet to the muxer: Invalid argument";
+        assert!(blames_destination(muxer) && !is_encoder_fault(muxer));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_is_the_destinations_fault() {
+        for line in [
+            "[out#0/mp4 @ 0000] Error writing trailer: No space left on device",
+            "av_interleaved_write_frame(): No space left on device",
+            "[vost#0:0/h264_nvenc @ 0000] Error submitting a packet to the muxer: No space left on device",
+            "D:/rec/a.mp4: Permission denied",
+            "[out#0/mp4 @ 0000] Error opening output D:/rec/a.mp4: Access is denied.",
+            "/mnt/rec/a.mp4: Read-only file system",
+            "/home/a/rec.mp4: Disk quota exceeded",
+        ] {
+            assert!(blames_destination(line), "{line}");
+            assert!(!is_encoder_fault(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_label_of_the_default_has_no_doubled_parentheses() {
+        for codec in ["libx264", "h264_nvenc", "h264_amf", "h264_qsv", "prores_ks"] {
+            assert!(!short_name(codec).contains('('), "{codec}");
+        }
+        assert_eq!(short_name("libx264"), "x264, CPU");
+    }
+
+    fn slow_tries() -> Detected {
+        thread::sleep(Duration::from_millis(600));
+        works(&["h264_nvenc"])
+    }
+
+    #[test]
+    fn asking_what_is_known_does_not_wait_for_the_tries() {
+        static CACHE: Cache = Cache::new();
+        let began = Instant::now();
+        let first = CACHE.get(slow_tries, |d| d.map(|d| d.best(&[]).map(str::to_string)));
+        let again = CACHE.get(slow_tries, |d| d.is_some());
+        assert!(began.elapsed() < Duration::from_millis(300), "{:?}", began.elapsed());
+        assert_eq!((first, again), (None, false), "nothing is known while they run");
+        assert!(CACHE.probing());
+        // Once they are done, the answer is there and no tries start again.
+        let until = Instant::now() + Duration::from_secs(10);
+        while CACHE.probing() {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let known = CACHE.get(slow_tries, |d| d.and_then(|d| d.best(&[]).map(str::to_string)));
+        assert_eq!(known.as_deref(), Some("h264_nvenc"));
+        assert!(!CACHE.probing());
+    }
+
+    #[test]
+    fn tries_that_panic_are_not_blocking_later_ones() {
+        static CACHE: Cache = Cache::new();
+        CACHE.get(|| panic!("no ffmpeg"), |_| ());
+        let until = Instant::now() + Duration::from_secs(10);
+        while CACHE.probing() {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(CACHE.get(slow_tries, |d| d.is_none()), "nothing was learnt, and it can be asked again");
+        assert!(CACHE.probing());
+    }
+
+    #[test]
     fn labels_are_short() {
         assert_eq!(short_name("h264_nvenc"), "NVENC");
-        assert_eq!(short_name("libx264"), "x264 (CPU)");
+        assert_eq!(short_name("libx264"), "x264, CPU");
     }
 
     /// Needs a card: skipped without one. Encodes a short clip with the encoder
