@@ -595,6 +595,40 @@ fn a_recording_profile_for_editing_is_chosen_in_the_settings() {
     end(h);
 }
 
+/// A recording can be set by quality: choosing it shows the slider in place of
+/// the bitrate and saves the mode. An editing profile has no such choice.
+#[test]
+fn a_recording_is_set_by_quality_from_the_settings() {
+    let mut p = small_project();
+    p.records[0].codec = "libx264".into();
+    p.records[1].codec = "libx264".into();
+    let mut h = desk(p);
+    h.state_mut().settings_open = true;
+    h.state_mut().settings_tab = 3;
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label_contains("Qualité (0 à 100)").count(), 0);
+    let bitrates = h.query_all_by_label_contains("Vidéo (kb/s)").count();
+    assert!(bitrates > 0);
+    // The first "Qualité" button belongs to recorder 1.
+    h.get_all_by_label("Qualité").next().unwrap().click();
+    h.run_steps(3);
+    assert_eq!(project(&h).records[0].rate_mode, RateMode::Quality);
+    assert_eq!(project(&h).records[1].rate_mode, RateMode::Bitrate, "the other recorder is left alone");
+    assert!(h.query_all_by_label_contains("Qualité (0 à 100)").count() > 0, "the slider shows");
+    assert_eq!(
+        h.query_all_by_label_contains("Vidéo (kb/s)").count(),
+        bitrates / 2,
+        "in place of the bitrate"
+    );
+    // An editing profile sets its own rate: no choice, and nothing to act on.
+    h.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
+    h.run_steps(3);
+    click(&mut h, "AVI MagicYUV (sans perte)");
+    assert_eq!(h.query_all_by_label_contains("Qualité (0 à 100)").count(), 0);
+    assert_eq!(project(&h).records[0].quality(), None);
+    end(h);
+}
+
 /// The recorder's codec list starts with "Automatic", which is kept in the
 /// project when chosen, and a saved codec is left as it was.
 #[test]
