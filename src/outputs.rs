@@ -1048,7 +1048,8 @@ fn try_software(ended: &Encoder, program: bool) -> Option<(Encoder, String)> {
     let (label, hardware) = (spec.label.clone(), ended.codec.clone());
     // Only the encoder's name goes to the log: the reason may carry an address.
     eprintln!("{label}: {hardware} did not start, using libx264");
-    let started = if program { Encoder::start_program(spec, ended.takes_nv12()) } else { Encoder::start(spec) };
+    let started =
+        if program { Encoder::start_program(spec, ended.takes_nv12()) } else { Encoder::start(spec) };
     let replacement = started.ok()?;
     let said = t!(
         "outputs.hardware_fallback",
