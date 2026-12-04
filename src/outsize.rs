@@ -61,19 +61,53 @@ impl Format {
 }
 
 /// Where each output pixel's `src / dst` source pixels lie on one axis: the
-/// first and the weights, fractional at the edges, adding up to 1.
-fn taps(src: usize, dst: usize) -> Vec<(usize, Vec<f32>)> {
-    let r = src as f32 / dst as f32;
-    (0..dst)
-        .map(|d| {
+/// first, and the weights, fractional at the edges, adding up to 1. Kept flat:
+/// the weights of pixel `d` are `weights[ends[d]..ends[d + 1]]`.
+struct Taps {
+    first: Vec<usize>,
+    ends: Vec<usize>,
+    weights: Vec<f32>,
+}
+
+impl Taps {
+    fn new(src: usize, dst: usize) -> Taps {
+        let r = src as f32 / dst as f32;
+        let mut taps = Taps { first: Vec::with_capacity(dst), ends: vec![0], weights: Vec::new() };
+        for d in 0..dst {
             let (a, b) = (d as f32 * r, (d + 1) as f32 * r);
             let first = (a.floor() as usize).min(src - 1);
             let last = (b.ceil() as usize).clamp(first + 1, src);
-            let w =
-                (first..last).map(|i| (((i + 1) as f32).min(b) - (i as f32).max(a)).max(0.0) / r).collect();
-            (first, w)
-        })
-        .collect()
+            taps.first.push(first);
+            taps.weights
+                .extend((first..last).map(|i| (((i + 1) as f32).min(b) - (i as f32).max(a)).max(0.0) / r));
+            taps.ends.push(taps.weights.len());
+        }
+        taps
+    }
+
+    fn at(&self, d: usize) -> (usize, &[f32]) {
+        (self.first[d], &self.weights[self.ends[d]..self.ends[d + 1]])
+    }
+}
+
+/// The taps for a change of length from `src` to `dst`, made once for each
+/// pair: a picture is scaled again every tick at the same sizes, and the
+/// weights would otherwise be made and thrown away each time.
+fn taps(src: usize, dst: usize) -> std::sync::Arc<Taps> {
+    use std::sync::{Arc, Mutex};
+    // A project's size, and a few outputs' sizes, on two axes.
+    const KEPT: usize = 16;
+    static MADE: Mutex<Vec<((usize, usize), Arc<Taps>)>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, t)) = made.iter().find(|(k, _)| *k == (src, dst)) {
+        return t.clone();
+    }
+    let t = Arc::new(Taps::new(src, dst));
+    if made.len() >= KEPT {
+        made.remove(0);
+    }
+    made.push(((src, dst), t.clone()));
+    t
 }
 
 /// The picture at another size: each new pixel is the mean of the area of the
@@ -91,9 +125,9 @@ pub fn scale(f: &Frame, w: usize, h: usize) -> Frame {
     }
     let (xs, ys) = (taps(f.w, w), taps(f.h, h));
     out.data.par_chunks_mut(w * 4).enumerate().with_min_len(ROWS / 4).for_each(|(y, row)| {
-        let (first_row, wy) = &ys[y];
+        let (first_row, wy) = ys.at(y);
         for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let (first_col, wx) = &xs[x];
+            let (first_col, wx) = xs.at(x);
             let mut acc = [0f32; 4];
             for (j, ky) in wy.iter().enumerate() {
                 let at = ((first_row + j) * f.w + first_col) * 4;
@@ -111,11 +145,6 @@ pub fn scale(f: &Frame, w: usize, h: usize) -> Frame {
         }
     });
     out
-}
-
-/// The picture at `size`, itself when it already is.
-pub fn fit(f: std::sync::Arc<Frame>, size: (usize, usize)) -> std::sync::Arc<Frame> {
-    if (f.w, f.h) == size { f } else { std::sync::Arc::new(scale(&f, size.0, size.1)) }
 }
 
 /// Collects the items that share a key, in the order the keys first appear.
@@ -194,6 +223,24 @@ mod tests {
         }
         let s = scale(&check, 30, 30);
         assert!(s.data.chunks(4).all(|p| p[0] == 127), "a whole ratio averages exactly");
+    }
+
+    /// The weights are made once for a pair of lengths, and a picture scaled
+    /// again comes out the same.
+    #[test]
+    fn the_weights_are_kept_for_the_next_picture() {
+        let (a, b) = (taps(1920, 1280), taps(1920, 1280));
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "made once");
+        for d in 0..1280 {
+            let sum: f32 = a.at(d).1.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-4, "pixel {d} weighs {sum}");
+        }
+        let mut src = Frame::solid(96, 54, [0, 0, 0]);
+        for (i, v) in src.data.iter_mut().enumerate() {
+            *v = (i * 7 % 251) as u8;
+        }
+        let (first, again) = (scale(&src, 64, 36), scale(&src, 64, 36));
+        assert_eq!(first.data, again.data);
     }
 
     #[test]

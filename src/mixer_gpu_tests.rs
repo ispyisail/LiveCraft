@@ -882,6 +882,27 @@ fn outputs_of_one_size_share_the_picture_made_for_them() {
     assert!(!Arc::ptr_eq(&a, &again));
 }
 
+/// An input's picture is scaled once for the SRT, multi and ending encoders
+/// of one size, and kept while it is the same picture.
+#[test]
+fn an_inputs_picture_is_scaled_once_for_the_outputs_of_one_size() {
+    let mut m = Mixer::default();
+    let pic = Arc::new(picture(192, 108, 2, false));
+    let small = (96, 56);
+    let a = m.fit(pic.clone(), small);
+    let b = m.fit(pic.clone(), small);
+    assert!(Arc::ptr_eq(&a, &b) && (a.w, a.h) == small, "one scaling for two outputs");
+    assert!(Arc::ptr_eq(&m.fit(pic.clone(), (192, 108)), &pic), "its own size is not copied");
+    m.forget_unused_fits();
+    assert!(Arc::ptr_eq(&m.fit(pic.clone(), small), &a), "the same picture next tick");
+    // A tick in which nobody asked lets it go, with the picture it held.
+    m.forget_unused_fits();
+    m.forget_unused_fits();
+    assert!(m.fitted.is_empty());
+    let other = Arc::new(picture(192, 108, 3, false));
+    assert!(!Arc::ptr_eq(&m.fit(other, small), &a));
+}
+
 /// The card is asked for each size once, however many outputs are of it.
 #[test]
 fn outputs_of_one_size_ask_for_one_readback() {

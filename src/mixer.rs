@@ -153,6 +153,11 @@ struct Mixer {
     /// The program scaled for the outputs that are not made at its size,
     /// once for each picture and size.
     scaled: HashMap<(usize, usize), (Arc<Frame>, Arc<Frame>)>,
+    /// An input's picture scaled for an SRT, multi or ending encoder of
+    /// another size, once for each picture and size, whichever outputs ask:
+    /// the picture it came from (held, so that its address is its own), the
+    /// scaled one, and whether this tick asked for it.
+    fitted: HashMap<(usize, (usize, usize)), (Arc<Frame>, Arc<Frame>, bool)>,
     last_sig: u64,
     cpu: Cpu,
     pics: Pictures<Cpu>,
@@ -404,6 +409,26 @@ impl Mixer {
         let f = Arc::new(outsize::scale(out, size.0, size.1));
         self.scaled.insert(size, (out.clone(), f.clone()));
         f
+    }
+
+    /// `f` at `size`, scaled once for each picture however many outputs ask.
+    fn fit(&mut self, f: Arc<Frame>, size: (usize, usize)) -> Arc<Frame> {
+        if (f.w, f.h) == size {
+            return f;
+        }
+        let key = (Arc::as_ptr(&f) as usize, size);
+        let entry = self.fitted.entry(key).or_insert_with(|| {
+            let scaled = Arc::new(outsize::scale(&f, size.0, size.1));
+            (f, scaled, false)
+        });
+        entry.2 = true;
+        entry.1.clone()
+    }
+
+    /// Lets go of the pictures nobody asked for in this tick, and readies the
+    /// rest for the next: a still picture is not scaled again.
+    fn forget_unused_fits(&mut self) {
+        self.fitted.retain(|_, (_, _, used)| std::mem::take(used));
     }
 
     /// Lets go of what was made from programs that are no more.
@@ -1213,7 +1238,7 @@ impl Engine {
             if enc.due()
                 && let Some(f) = m.picture(*id, c, 0)
             {
-                enc.push_video(outsize::fit(f, enc.size()), at);
+                enc.push_video(m.fit(f, enc.size()), at);
             }
         }
         let srt: Vec<Route> = self.srt.lock().unwrap().iter().map(|(r, _)| *r).collect();
@@ -1222,7 +1247,7 @@ impl Engine {
                 && let Some((_, enc)) = self.srt.lock().unwrap().get(n)
                 && enc.due()
             {
-                enc.push_video(outsize::fit(f, enc.size()), at);
+                enc.push_video(m.fit(f, enc.size()), at);
             }
         }
         let cams: Vec<u64> = self.replay.lock().unwrap().cams.iter().map(|c| c.input).collect();
@@ -1248,9 +1273,10 @@ impl Engine {
             if let Some(f) = picture
                 && e.encoder.due()
             {
-                e.encoder.push_video(outsize::fit(f.clone(), e.encoder.size()), at);
+                e.encoder.push_video(m.fit(f.clone(), e.encoder.size()), at);
             }
         }
+        m.forget_unused_fits();
     }
 
     fn update_thumbs(&self, m: &mut Mixer, c: &Ctx) {
