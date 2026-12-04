@@ -588,10 +588,27 @@ mod tests {
         }
     }
 
+    /// The tests that start a real encoder skip without ffmpeg, as on the CI runners.
+    fn have_ffmpeg() -> bool {
+        let found = std::process::Command::new(crate::ffmpeg::program("ffmpeg"))
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !found {
+            eprintln!("ignoré : pas de ffmpeg");
+        }
+        found
+    }
+
     /// Composing on the processor, the picture loop would pay for the NV12
     /// conversion that ffmpeg pays for otherwise: the pipe is RGBA then.
     #[test]
     fn an_encoder_started_while_composing_on_the_processor_gets_rgba() {
+        if !have_ffmpeg() {
+            return;
+        }
         let enc = Encoder::start_program(program_spec(), false).unwrap();
         assert!(!enc.takes_nv12());
         enc.finish(Duration::from_secs(2));
@@ -618,6 +635,9 @@ mod tests {
     /// A recording that is ending still takes NV12 made on the card.
     #[test]
     fn an_ending_nv12_encoder_still_has_nv12_made() {
+        if !have_ffmpeg() {
+            return;
+        }
         let engine = Engine::start(Project::blank());
         assert!(!engine.nv12_wanted());
         let enc = Encoder::start_program(program_spec(), true).unwrap();
