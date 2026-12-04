@@ -308,7 +308,7 @@ impl Engine {
                 h,
                 fps,
                 kbps: cfg.video_kbps.min(20000),
-                quality: None,
+                quality: cfg.quality(),
                 audio_kbps: 160,
                 audio,
             });
