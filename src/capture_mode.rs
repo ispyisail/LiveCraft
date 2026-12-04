@@ -299,7 +299,8 @@ pub fn plan(modes: &[Mode], want: Want, setting: &str) -> Plan {
 
 /// A mode in words, for the note: `1280x720 25 fps`.
 fn note_text(choice: &Choice) -> String {
-    format!("{}x{} {} fps", choice.size.0, choice.size.1, rate_text(choice.fps))
+    t!("sources.camera_mode_size", w = choice.size.0, h = choice.size.1, fps = rate_text(choice.fps))
+        .to_string()
 }
 
 /// `plain` is the arguments with no options; they go in before its `-i`.
@@ -346,28 +347,64 @@ impl Fallback {
 
 enum Listing {
     Reading,
+    /// ffmpeg did not answer at all, and when: asked again after a pause.
+    Failed(Instant),
     Done(Vec<Mode>),
 }
 
 static CACHE: LazyLock<Mutex<HashMap<String, Listing>>> = LazyLock::new(Mutex::default);
 
-/// The device's modes if already read.
-pub fn cached(device: &str) -> Option<Vec<Mode>> {
+/// How long the picker waits before asking again after a list that never came.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// What is known of a device's modes.
+#[derive(Debug, PartialEq)]
+pub enum Known {
+    /// Nobody asked yet.
+    Unasked,
+    /// ffmpeg is being asked now.
+    Reading,
+    /// ffmpeg did not answer; it is asked again later.
+    Failed,
+    Ready(Vec<Mode>),
+}
+
+/// What is known of the device's modes, without asking.
+pub fn cached(device: &str) -> Known {
     match CACHE.lock().unwrap().get(device) {
-        Some(Listing::Done(modes)) => Some(modes.clone()),
-        _ => None,
+        None => Known::Unasked,
+        Some(Listing::Reading) => Known::Reading,
+        Some(Listing::Failed(_)) => Known::Failed,
+        Some(Listing::Done(modes)) => Known::Ready(modes.clone()),
     }
 }
 
 /// Reads the device's list once, in the background, for the settings picker.
+/// The picker calls it on every frame while the list is missing, so it takes
+/// the cache entry first and starts a read only for whoever got it. Windows
+/// only: DirectShow is the one that lists modes.
 pub fn read_in_background(device: &str) {
+    if cfg!(windows) {
+        read_in_background_with(device, |device| {
+            read(&device);
+        });
+    }
+}
+
+fn read_in_background_with(device: &str, read: impl FnOnce(String) + Send + 'static) {
     if device.is_empty() {
         return;
     }
+    {
+        let mut cache = CACHE.lock().unwrap();
+        let retry = matches!(cache.get(device), Some(Listing::Failed(at)) if at.elapsed() >= RETRY_AFTER);
+        if cache.contains_key(device) && !retry {
+            return;
+        }
+        cache.insert(device.to_string(), Listing::Reading);
+    }
     let device = device.to_string();
-    std::thread::spawn(move || {
-        modes(&device);
-    });
+    std::thread::spawn(move || read(device));
 }
 
 /// The device's modes, read once and kept. Blocks while ffmpeg asks the
@@ -383,7 +420,8 @@ pub fn modes(device: &str) -> Vec<Mode> {
             match cache.get(device) {
                 Some(Listing::Done(modes)) => return modes.clone(),
                 Some(Listing::Reading) => {}
-                None => {
+                // An input starting asks again, whatever the picker was told.
+                Some(Listing::Failed(_)) | None => {
                     cache.insert(device.to_string(), Listing::Reading);
                     break;
                 }
@@ -394,16 +432,26 @@ pub fn modes(device: &str) -> Vec<Mode> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    read(device)
+}
+
+/// Asks ffmpeg and keeps the answer. The caller has put `Reading` in the cache.
+fn read(device: &str) -> Vec<Mode> {
     let log = list_options_log(device);
     let modes = log.as_deref().map(parse_options).unwrap_or_default();
-    let mut cache = CACHE.lock().unwrap();
-    if log.is_some() {
-        cache.insert(device.to_string(), Listing::Done(modes.clone()));
-    } else {
-        // Not answered at all (ffmpeg missing, device stuck): ask again next time.
-        cache.remove(device);
-    }
+    let entry = match log {
+        Some(_) => Listing::Done(modes.clone()),
+        // Not answered at all (ffmpeg missing, device stuck): ask again later.
+        None => Listing::Failed(Instant::now()),
+    };
+    CACHE.lock().unwrap().insert(device.to_string(), entry);
     modes
+}
+
+/// Puts a list in the cache, as if the device had answered.
+#[cfg(test)]
+pub fn seed(device: &str, modes: Vec<Mode>) {
+    CACHE.lock().unwrap().insert(device.to_string(), Listing::Done(modes));
 }
 
 /// What ffmpeg printed about the device's modes, None if it could not be run
@@ -429,7 +477,7 @@ fn list_options_log(device: &str) -> Option<String> {
             Ok(Some(_)) => return reader.join().ok(),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             _ => {
-                let _ = child.kill();
+                crate::platform::end_process_tree(&mut child);
                 let _ = child.wait();
                 return None;
             }
@@ -706,7 +754,7 @@ video=Nothing: Immediate exit requested
             "-video_size 1920x1080 -framerate 25 -pixel_format uyvy422"
         );
         let note = plan(&modes, want(1920, 1080, 50.0), "").note.unwrap();
-        assert!(note.contains("1920x1080 25 fps"), "{note}");
+        assert!(note.contains("1920x1080 25"), "{note}");
         assert_eq!(plan(&modes, want(1920, 1080, 25.0), "").note, None);
     }
 
@@ -748,5 +796,44 @@ video=Nothing: Immediate exit requested
         assert_eq!(rate_arg(59.94), "60000/1001");
         assert_eq!(rate_arg(23.976), "24000/1001");
         assert_eq!(rate_arg(12.5), "12.5");
+    }
+
+    /// The picker asks on every frame while the list is missing: only the
+    /// first ask may start a read.
+    #[test]
+    fn asking_every_frame_starts_one_read() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let device = "unit test camera: one read";
+        assert_eq!(cached(device), Known::Unasked);
+        let started = Arc::new(AtomicUsize::new(0));
+        for _ in 0..200 {
+            let started = started.clone();
+            read_in_background_with(device, move |_| {
+                started.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        // The thread of the first one may still be starting.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while started.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert_eq!(cached(device), Known::Reading, "being read is not 'never asked'");
+        seed(device, Vec::new());
+        read_in_background_with(device, |_| panic!("a list already read is not read again"));
+    }
+
+    #[test]
+    fn a_list_that_never_came_is_asked_again_only_after_a_pause() {
+        let device = "unit test camera: failed";
+        CACHE.lock().unwrap().insert(device.to_string(), Listing::Failed(Instant::now()));
+        assert_eq!(cached(device), Known::Failed);
+        read_in_background_with(device, |_| panic!("too soon"));
+        let long_ago = Instant::now().checked_sub(RETRY_AFTER + Duration::from_secs(1)).unwrap();
+        CACHE.lock().unwrap().insert(device.to_string(), Listing::Failed(long_ago));
+        read_in_background_with(device, |_| {});
+        assert!(matches!(cached(device), Known::Reading | Known::Unasked));
     }
 }

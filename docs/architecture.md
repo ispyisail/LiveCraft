@@ -49,6 +49,7 @@ finished. Streams stop at once.
 | `gpu.rs`, `gpu.wgsl` | Pixels on the graphics card, with the same arithmetic |
 | `sets.rs` | Virtual sets: built-in decors and camera moves; the mixer composes them |
 | `sources.rs`, `playback.rs`, `browser.rs`, `dvd.rs` | Where pictures and sound come from |
+| `capture_mode.rs` | The video modes a DirectShow camera lists (Windows only): which one to open at the show's size and rate, the picker's list, and the retry with no options |
 | `decode.rs` | Which files and streams the graphics card decodes |
 | `call.rs` | Video calls: the guest's link and page, and the call received in the windowless browser |
 | `slides.rs` | Presentations, turned into one picture per slide by PowerPoint or LibreOffice |

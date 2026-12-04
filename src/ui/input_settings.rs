@@ -1139,11 +1139,23 @@ fn call_editor(ui: &mut egui::Ui, token: &mut String, address: &mut String, lan:
 
 /// The video modes the device listed, or automatic. The list is read in the
 /// background the first time, so the window never waits for the device.
+/// Only DirectShow lists modes, so elsewhere there is no picker, and a mode
+/// saved on Windows says it is ignored.
 fn camera_mode_combo(ui: &mut egui::Ui, device: &str, mode: &mut String, note: Option<String>) {
-    let modes = crate::capture_mode::cached(device);
-    if modes.is_none() {
-        crate::capture_mode::read_in_background(device);
+    if !cfg!(windows) {
+        if !mode.is_empty() {
+            ui.label(RichText::new(t!("input_settings.camera_mode_windows_only")).small().color(ORANGE));
+        }
+        return;
     }
+    let modes = match crate::capture_mode::cached(device) {
+        crate::capture_mode::Known::Ready(modes) => Some(modes),
+        known => {
+            crate::capture_mode::read_in_background(device);
+            // A list that never came is not "being read": nothing to wait for.
+            if known == crate::capture_mode::Known::Failed { Some(Vec::new()) } else { None }
+        }
+    };
     ui.horizontal(|ui| {
         ui.label(t!("input_settings.camera_mode"));
         let shown =
