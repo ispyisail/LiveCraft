@@ -26,7 +26,9 @@ const MAX_FN_EXPR_DEPTH: usize = 32;
 /// the work between two sleeps is bounded: every push costs at least one operation,
 /// so this is also a ceiling on what a script can add to memory in one slice.
 /// A script that waits (a show is mostly waiting) never meets it.
-const MAX_OPS_PER_SLICE: u64 = 200_000;
+/// Two million is a few milliseconds of a bare loop, or about a second of
+/// filling nested arrays, and far more than any show's work between two waits.
+const MAX_OPS_PER_SLICE: u64 = 2_000_000;
 
 /// How often `sleep` looks at the stop request.
 const SLEEP_SLICE: Duration = Duration::from_millis(10);
@@ -491,10 +493,14 @@ mod tests {
     #[test]
     fn stop_all_ends_a_runaway_loop_and_a_long_sleep() {
         let desk = desk();
-        for code in ["loop { }", "sleep(60000)", "while true { let x = 1; }"] {
+        // A loop with no pause at all ends by itself once its slice of work is
+        // used, which takes milliseconds: these keep working with short pauses,
+        // so only the stop can end them.
+        let busy = "let i = 0; loop { i += 1; if i % 10000 == 0 { sleep(1); } }";
+        let spinning = "while true { let x = 1; sleep(1); }";
+        for code in [busy, "sleep(60000)", spinning] {
             let h = desk.start_rhai(&rhai_script(code)).unwrap();
-            // Short, as a loop with no pause ends by itself once its slice of work is used.
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(100));
             assert!(!h.is_finished(), "{code}");
             let began = Instant::now();
             desk.call("ScriptStopAll", &Args::new()).unwrap();
