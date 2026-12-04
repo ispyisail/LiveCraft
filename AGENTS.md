@@ -32,4 +32,6 @@ and is easy to test, `src/mixer.rs` makes pictures, `src/sources.rs` and `src/pl
 - A file ends where it was stopped only if fed after the stop: sound is made ahead of its time and
   pictures after composing, so cut off at once a file repeats its last pictures for sound it had.
 - Stopping a child process must end its whole tree, as ffmpeg may be started through a launcher.
+- A network input's sound ring (`Ring::clear`) and its `Playout` (`reset`) are one position: reset them
+  together at each decoder start, or the sound position is stale and the sound plays early or late.
 - Do not measure speed by feel. Find what costs time on a real project before changing anything.

@@ -20,7 +20,13 @@ The picture loop, the sound loop and every encoder read one clock (`clock.rs`). 
 stands for a fixed time on it, and what the tick makes is stamped with that time. An encoder places
 pictures and sound by their stamps from the moment it started, not by counting what arrived: a late
 tick or a full queue costs a repeated picture, a lost block a moment of silence, and the two never
-drift apart. Sound from a microphone, a live network stream, an NDI or OMT sender or a video call guest
+drift apart. Network inputs (`playout.rs`) are the exception to following the sender's clock: their
+pictures and sound are each counted as they arrive (picture n at n / fps, sound frame m at m / 48000)
+and played at a position that runs behind the newest of both by a latency just above the longest
+hold-up lately, so both come out together whatever the sender's muxing. That position and our clock
+are the same `clock::now`; the sound loop steers its drift to it, and the picture shown is the latest
+at or before it. The pictures waiting are capped (160 MiB each); past that the oldest are dropped.
+Sound from a microphone, an NDI or OMT sender or a video call guest
 (heard at the pace of the browser receiving the call) runs on that device's clock, not ours: the sound
 loop learns how fast each one runs and takes a frame more or less now and then to match, keeping what
 waits near 10 ms, so a fast device does not fall further and further behind the picture, which these
@@ -53,6 +59,7 @@ finished. Streams stop at once.
 | `call.rs` | Video calls: the guest's link and page, and the call received in the windowless browser |
 | `slides.rs` | Presentations, turned into one picture per slide by PowerPoint or LibreOffice |
 | `clock.rs` | The shared clock: pacing the loops, placing pictures and sound in encoders |
+| `playout.rs` | Network inputs played by stream time: the play position, its latency, and the picture queue (capped in bytes) |
 | `audio.rs`, `dsp.rs` | The sound loop, buses and per-input processing |
 | `plugins.rs`, `clap.rs` | CLAP plug-ins: finding, running and saving them. Their own thread starts, saves and shows them; the sound thread only runs blocks, without waiting on a lock. Tests build `fixtures/clap-test-gain` |
 | `output.rs`, `outputs.rs` | One encoder, and starting and stopping them |

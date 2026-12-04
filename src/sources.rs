@@ -227,16 +227,18 @@ impl InputRt {
 
     pub fn latest(&self) -> Option<Arc<Frame>> {
         match &self.playout {
-            Some(p) => {
-                p.lock().unwrap().shown(playout::clock()).or_else(|| self.frame.lock().unwrap().clone())
-            }
+            // Before the first picture reaches `P` there is none shown; then
+            // `frame` is only what the input was seeded with (a placeholder),
+            // as `publish` never writes it for a played-out input.
+            Some(p) => Playout::locked(p, |p| p.shown(playout::clock()))
+                .or_else(|| self.frame.lock().unwrap().clone()),
             None => self.frame.lock().unwrap().clone(),
         }
     }
 
     pub fn seq(&self) -> u64 {
         let own = self.seq.load(Ordering::Acquire);
-        own + self.playout.as_ref().map_or(0, |p| p.lock().unwrap().changes(playout::clock()))
+        own + self.playout.as_ref().map_or(0, |p| Playout::locked(p, |p| p.changes(playout::clock())))
     }
 
     pub fn peak(&self) -> f32 {
@@ -281,7 +283,7 @@ impl InputRt {
     /// Returns the buffer it replaced when nobody else still uses it.
     pub fn publish(&self, f: Frame) -> Option<Frame> {
         if let Some(p) = &self.playout {
-            return p.lock().unwrap().picture(playout::clock(), f);
+            return Playout::locked(p, |p| p.picture(playout::clock(), f));
         }
         let old = self.frame.lock().unwrap().replace(Arc::new(f));
         self.seq.fetch_add(1, Ordering::Release);
@@ -962,8 +964,11 @@ pub(crate) fn run_capture(
         // muxing, which is what the play position steers by.
         let timed = rt.playout.is_some();
         if let Some(p) = &rt.playout {
-            p.lock().unwrap().reset();
-            rt.audio.as_ref().inspect(|r| r.clear());
+            // Together: the ring's counts and the playout's are one position.
+            Playout::locked(p, |p| p.reset());
+            if let Some(r) = &rt.audio {
+                r.clear();
+            }
         }
         if timed {
             let fit = format!("fps={fps}:start_time=0,{}", fit_scale(w, h));
@@ -1109,7 +1114,7 @@ pub(crate) fn pump_audio(rt: &InputRt, mut out: impl Read, session_stop: Option<
         }
         ring.push(&samples);
         if let Some(p) = &rt.playout {
-            p.lock().unwrap().sound(playout::clock(), ring.pushed());
+            Playout::locked(p, |p| p.sound(playout::clock(), ring.pushed()));
         }
     }
 }
