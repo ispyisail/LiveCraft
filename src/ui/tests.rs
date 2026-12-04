@@ -1564,3 +1564,16 @@ fn a_plugin_added_in_the_audio_settings_treats_the_sound() {
     settle(&mut h, "the plug-in is let go", |h| view(h).is_none());
     end(h);
 }
+
+/// A stream that dropped says so once, in the status line: the Stream button
+/// keeps its name.
+#[test]
+fn a_reconnecting_stream_is_said_once_not_on_the_button_too() {
+    let mut h = desk(small_project());
+    assert_eq!(h.query_all_by_label_contains("Reconnexion").count(), 0);
+    h.state().engine.pretend_stream_reconnecting();
+    h.run_steps(4);
+    assert_eq!(h.query_all_by_label_contains("Reconnexion").count(), 1, "said more than once");
+    assert!(h.query_all_by_label_contains("Diffuser").count() >= 1, "the button lost its name");
+    end(h);
+}

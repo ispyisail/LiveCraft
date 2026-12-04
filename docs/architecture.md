@@ -55,7 +55,7 @@ finished. Streams stop at once.
 | `clock.rs` | The shared clock: pacing the loops, placing pictures and sound in encoders |
 | `audio.rs`, `dsp.rs` | The sound loop, buses and per-input processing |
 | `plugins.rs`, `clap.rs` | CLAP plug-ins: finding, running and saving them. Their own thread starts, saves and shows them; the sound thread only runs blocks, without waiting on a lock. Tests build `fixtures/clap-test-gain` |
-| `output.rs`, `outputs.rs` | One encoder, and starting and stopping them |
+| `output.rs`, `outputs.rs` | One encoder, starting and stopping them, and restarting a dropped stream (2 s, 5 s, then every 10 s, with the settings it started with; it gives up on an error that cannot heal, as a refused key or a bad address) |
 | `netvideo.rs`, `ndi.rs`, `omt.rs` | NDI and OMT in and out; runtimes loaded on first use, never shipped |
 | `replay.rs`, `extras.rs` | Instant replay, scripts, data sources, PTZ |
 | `delay.rs` | Video Delay: the pictures and sound kept to show an input again later; the mixer and the sound loop feed it |
