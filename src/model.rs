@@ -687,7 +687,8 @@ pub enum GoAction {
 pub enum Deinterlace {
     /// When the source is interlaced: from what the file or the stream says,
     /// or, for a camera that says nothing, from what its pictures look like.
-    /// A progressive source is left as it is.
+    /// A progressive source is left as it is. A camera costs about a
+    /// quarter of a core per 1080 picture to look at, so cameras start Off.
     #[default]
     Auto,
     On,
@@ -851,6 +852,12 @@ impl Input {
     pub fn new(id: u64, name: impl Into<String>, kind: Kind) -> Self {
         let live_audio = matches!(kind, Kind::Microphone { .. } | Kind::Tone | Kind::SystemAudio);
         let audio = AudioCfg { follow: !live_audio, ..AudioCfg::default() };
+        // A camera's pictures carry no flag, so Auto must look at every one
+        // (see `deinterlace`): about a quarter of a core per 1080 camera,
+        // progressive or not. A camera starts Off; the others cost nothing
+        // unless flagged.
+        let deinterlace =
+            if matches!(kind, Kind::Camera { .. }) { Deinterlace::Off } else { Deinterlace::Auto };
         Self {
             id,
             name: name.into(),
@@ -862,7 +869,7 @@ impl Input {
             effects: Vec::new(),
             layers: Vec::new(),
             mirror: false,
-            deinterlace: Deinterlace::Auto,
+            deinterlace,
             category: None,
             compact: false,
             go: GoAction::QuickPlay,
