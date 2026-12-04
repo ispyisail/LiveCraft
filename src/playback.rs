@@ -30,16 +30,17 @@ pub struct Spec {
 impl Spec {
     #[cfg(test)]
     pub(crate) fn pipe_for_test(&self, on_card: bool, w: usize, h: usize) -> Pipe {
-        self.pipe(on_card, w, h)
+        Pipe::file(on_card, self.look().as_ref(), w, h)
     }
 
-    /// How this file's pictures are piped, from what ffprobe says of it.
-    /// Only a plain file is asked about: a numbered series or a disc has
-    /// other options, and stays RGBA.
-    fn pipe(&self, on_card: bool, w: usize, h: usize) -> Pipe {
+    /// What ffprobe says of this file. Only a plain file is asked about (a
+    /// numbered series or a disc has other options, and stays RGBA). Asked
+    /// once per start: a slow ffprobe is waited for once, not once for the
+    /// pipe and again for the deinterlacer.
+    fn look(&self) -> Option<decode::Look> {
         match self.input_args.as_slice() {
-            [flag, path] if flag == "-i" => Pipe::file(on_card, decode::look(path).as_ref(), w, h),
-            _ => Pipe::Rgba,
+            [flag, path] if flag == "-i" => decode::look(path),
+            _ => None,
         }
     }
 
@@ -233,20 +234,15 @@ fn play_once(
     fps: u32,
     choice: &CardChoice,
 ) -> End {
-    let pipe = spec.pipe(rt.on_card.load(Ordering::Relaxed), w, h);
+    let look = spec.look();
+    let pipe = Pipe::file(rt.on_card.load(Ordering::Relaxed), look.as_ref(), w, h);
     let size = pipe.bytes(w, h);
     let frame_ms = 1000.0 / fps as f64;
     // Only a plain file says how it is interlaced.
-    let origin = match spec.input_args.as_slice() {
-        [flag, path] if flag == "-i" => {
-            let look = decode::look(path);
-            Some(Origin::File {
-                order: look.as_ref().map(|l| l.order),
-                fps: look.as_ref().and_then(|l| l.fps),
-            })
-        }
-        _ => None,
-    };
+    let origin = matches!(spec.input_args.as_slice(), [flag, _] if flag == "-i").then(|| Origin::File {
+        order: look.as_ref().map(|l| l.order),
+        fps: look.as_ref().and_then(|l| l.fps),
+    });
     let fit = input_filter(w, h, fps, pipe, rt.deinterlace(), origin);
     let vf = if (spec.rate - 1.0).abs() < 0.001 { fit } else { format!("setpts=PTS/{},{fit}", spec.rate) };
     let card = choice.now();

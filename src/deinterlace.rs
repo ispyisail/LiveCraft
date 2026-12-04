@@ -15,6 +15,13 @@
 //!   pictures and sets (or clears) the flag and the field order itself,
 //!   so no restart or second look is needed.
 //!
+//! DirectShow's stream line names no field order, so a camera cannot be
+//! told interlaced from progressive at start: Auto looks at every picture,
+//! at a cost, and a new camera input starts Off (see `Input::new`).
+//!
+//! Alpha: `bwdif` takes the `yuva*` formats and passes the alpha plane on
+//! untouched (tested below), so files with alpha need no exception in Auto.
+//!
 //! The rate: `bwdif` can make a picture of each field (`send_field`, 50 from
 //! 1080i50's 25 frames) or one of each frame (`send_frame`). The fields are
 //! used when the project runs at least 1.5 times as fast as the source's
@@ -204,10 +211,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_camera_starts_off_as_looking_at_every_picture_costs_a_quarter_core() {
+        let camera = Kind::Camera { device: "cam".into(), ptz_host: String::new() };
+        assert_eq!(Input::new(1, "cam", camera).deinterlace, Deinterlace::Off);
+        let stream = Kind::Network { url: "srt://x".into(), buffer_ms: 0 };
+        assert_eq!(Input::new(2, "net", stream).deinterlace, Deinterlace::Auto);
+        assert_eq!(
+            Input::new(
+                3,
+                "file",
+                Kind::Video { path: "a.mp4".into(), looped: false, mark_in: 0, mark_out: 0, rate: 1.0 }
+            )
+            .deinterlace,
+            Deinterlace::Auto
+        );
+    }
+
     // --- With the real ffmpeg: the filters this module builds, through the
     // chain an input runs (`sources::input_filter`), on generated clips.
 
     use crate::decode;
+    use crate::model::{Input, Kind};
     use crate::sources::{self, Pipe, ffmpeg};
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
@@ -218,7 +243,7 @@ mod tests {
     fn have_ffmpeg() -> bool {
         let found = ffmpeg().arg("-version").stdout(Stdio::null()).status().is_ok_and(|s| s.success());
         if !found {
-            eprintln!("test sauté : pas de ffmpeg");
+            eprintln!("ignoré : pas de ffmpeg");
         }
         found
     }
@@ -243,13 +268,11 @@ mod tests {
             "-i",
             "testsrc2=s=640x360:r=50:d=2",
             "-vf",
-            "tinterlace=mode=interleave_top,format=yuv420p",
+            "tinterlace=mode=interleave_top,setfield=tff,format=yuv420p",
             "-c:v",
             "mpeg2video",
             "-flags",
             "+ildct+ilme",
-            "-top",
-            "1",
             "-b:v",
             "12M",
             "-r",
@@ -398,6 +421,43 @@ mod tests {
         let after = through(&file_args(&clip), &chain(Deinterlace::Auto, Origin::Stream, 25));
         assert!(after.progressive >= 9 * after.interlaced, "{} / {}", after.progressive, after.interlaced);
         assert_eq!(after.frames, 50);
+    }
+
+    /// `bwdif` works on the alpha formats (`yuva*`) and hands them on as they were, so a file
+    /// with alpha that ffprobe does not call progressive loses nothing in Auto.
+    #[test]
+    fn alpha_survives_the_deinterlacer_in_auto() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let clip = scratch("alpha.mkv");
+        run(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=640x360:r=25:d=1,format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='if(gt(X,320),0,255)'",
+            "-c:v",
+            "ffv1",
+            clip.to_str().unwrap(),
+        ]);
+        let look = decode::look(clip.to_str().unwrap()).expect("ffprobe says what the file holds");
+        assert!(!look.opaque, "the clip has alpha, so it is piped as RGBA");
+        // Many codecs do not say the order: Auto then adds bwdif, which must keep the alpha.
+        let origin = Origin::File { order: None, fps: look.fps };
+        let vf = sources::input_filter(W, H, 25, Pipe::Rgba, Deinterlace::Auto, Some(origin));
+        assert!(vf.contains("bwdif"), "{vf}");
+        let out = ffmpeg()
+            .args(["-v", "error", "-i", clip.to_str().unwrap(), "-an", "-vf", &vf])
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout.len() / (W * H * 4), 25);
+        let alpha: Vec<u8> = out.stdout.iter().skip(3).step_by(4).copied().collect();
+        let clear = alpha.iter().filter(|a| **a == 0).count() as f64 / alpha.len() as f64;
+        let solid = alpha.iter().filter(|a| **a == 255).count() as f64 / alpha.len() as f64;
+        assert!((clear - 0.5).abs() < 0.02 && (solid - 0.5).abs() < 0.02, "clear {clear}, solid {solid}");
     }
 
     #[test]
