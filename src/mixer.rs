@@ -1135,13 +1135,15 @@ impl Engine {
         }
     }
 
-    /// The sizes the recordings and streams take the program as NV12 at, each
-    /// once however many outputs are of it.
-    fn nv12_sizes(&self) -> Vec<(usize, usize)> {
+    /// The sizes the recordings and streams, and those still ending, take the
+    /// program as NV12 at, each once however many outputs are of it.
+    pub(crate) fn nv12_sizes(&self) -> Vec<(usize, usize)> {
         let mut sizes = Vec::new();
         let recorders = self.recorders.lock().unwrap();
         let streamers = self.streamers.lock().unwrap();
-        for enc in recorders.iter().chain(streamers.iter()).filter(|e| e.takes_nv12()) {
+        let ending = self.ending.lock().unwrap();
+        let ending = ending.list.iter().map(|e| &e.encoder);
+        for enc in recorders.iter().chain(streamers.iter()).chain(ending).filter(|e| e.takes_nv12()) {
             if !sizes.contains(&enc.size()) {
                 sizes.push(enc.size());
             }

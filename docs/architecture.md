@@ -47,6 +47,7 @@ finished. Streams stop at once.
 | `canvas.rs` | The steps of composing, which the processor and the graphics card both follow |
 | `frame.rs`, `fx.rs`, `transitions.rs` | Pixels on the processor: blending, scaling, colour, keys, effects |
 | `gpu.rs`, `gpu.wgsl` | Pixels on the graphics card, with the same arithmetic |
+| `nv12.rs` | Pictures as encoders take them: NV12 planes in BT.709, made on the card or the processor |
 | `sets.rs` | Virtual sets: built-in decors and camera moves; the mixer composes them |
 | `sources.rs`, `playback.rs`, `browser.rs`, `dvd.rs` | Where pictures and sound come from |
 | `decode.rs` | Which files and streams the graphics card decodes |
@@ -77,8 +78,11 @@ The mixer composes through `canvas.rs`, written once for both. With a suitable g
 Vulkan or Metal, not a software emulation) the card does the work; otherwise, or if the card reports an
 error, the processor does, and Settings, Format says which. Each new source frame is uploaded once.
 Only pictures needed in memory come back: the output, for the encoders and the window, is sent back
-while the preview is composed, and is collected before the outputs need it. Blurs and sharpening stay
-on the processor. Both sides do the same arithmetic, and `mixer_gpu_tests.rs` checks that they agree.
+while the preview is composed, and is collected before the outputs need it. Recordings and streams that
+take NV12 get it made on the card: a third of the bytes come back, and ffmpeg has nothing to convert.
+An encoder started while the processor composes is fed RGBA instead, so the conversion stays in ffmpeg.
+Blurs and sharpening stay on the processor. Both sides do the same arithmetic, and `mixer_gpu_tests.rs`
+checks that they agree.
 
 ## Doing less
 
@@ -95,7 +99,7 @@ on the processor. Both sides do the same arithmetic, and `mixer_gpu_tests.rs` ch
 
 ## Rules worth keeping
 
-- Pixels are RGBA with premultiplied alpha.
+- Pixels are RGBA with premultiplied alpha. Only the pipes to encoders carry NV12.
 - Sizes in saved data are fractions of the frame, so projects survive a change of format.
 - Replay marks are moments of the show, not positions in a file. Every encoder logs when each picture it
   wrote was taken, so a file that lost pictures still finds the right one.
