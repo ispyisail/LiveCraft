@@ -596,6 +596,14 @@ impl Engine {
     }
 }
 
+/// Starts `spec` in place of an encoder that ended. A program output keeps
+/// the choice the ended one made about NV12 (`on_card`): the mixer makes NV12
+/// only while some encoder takes it, and which pictures it makes was decided
+/// when the first one started.
+fn start_again(spec: Spec, program: bool, on_card: bool) -> Result<Encoder, String> {
+    if program { Encoder::start_program(spec, on_card) } else { Encoder::start(spec) }
+}
+
 /// An output whose hardware encoder would not start, started again with
 /// libx264, and what to tell the person. `None` when the end was not the
 /// encoder's, or the new one will not start either: the output then stops, as
@@ -606,7 +614,7 @@ fn try_software(ended: &Encoder, program: bool) -> Option<(Encoder, String)> {
     let (label, hardware) = (spec.label.clone(), ended.codec.clone());
     // Only the encoder's name goes to the log: the reason may carry an address.
     eprintln!("{label}: {hardware} did not start, using libx264");
-    let started = if program { Encoder::start_program(spec) } else { Encoder::start(spec) };
+    let started = start_again(spec, program, ended.takes_nv12());
     let replacement = started.ok()?;
     let said = t!(
         "outputs.hardware_fallback",
@@ -735,6 +743,22 @@ mod tests {
         enc.finish(Duration::from_secs(2));
         let enc = Encoder::start_program(program_spec(), true).unwrap();
         assert!(enc.takes_nv12());
+        enc.finish(Duration::from_secs(2));
+    }
+
+    /// An output started again in software keeps the pipe the ended one had.
+    #[test]
+    fn a_restarted_program_output_keeps_its_pipe() {
+        if !have_ffmpeg() {
+            return;
+        }
+        for card in [true, false] {
+            let enc = start_again(program_spec(), true, card).unwrap();
+            assert_eq!(enc.takes_nv12(), card);
+            enc.finish(Duration::from_secs(2));
+        }
+        let enc = start_again(program_spec(), false, true).unwrap();
+        assert!(!enc.takes_nv12(), "only the program's own outputs take NV12");
         enc.finish(Duration::from_secs(2));
     }
 
