@@ -285,6 +285,11 @@ fn play_once(
         if rt.select.load(Ordering::Relaxed) >= 0 {
             break End::Jump;
         }
+        // The card was lost (or switched off) since this started on NV12:
+        // carry on from here as RGBA, which is what composes now.
+        if pipe == Pipe::Nv12 && spec.pipe(rt.on_card.load(Ordering::Relaxed), w, h) == Pipe::Rgba {
+            break End::Seek(rt.pos_ms.load(Ordering::Relaxed));
+        }
         // The first frame shows even when paused, so the card isn't black.
         if !rt.is_playing() && first_done {
             // A file cued before the card was known to pay off moves to it

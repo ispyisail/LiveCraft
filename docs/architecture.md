@@ -88,7 +88,9 @@ checks that they agree.
 
 On the card, a decoder's ffmpeg pipes NV12 (1.5 bytes a pixel, no conversion in ffmpeg) and the card makes
 the RGBA where it draws; on the processor, or before the mixer has said it composes on the card, inputs pipe
-RGBA as before. A live capture started on the processor restarts once when the card turns out to be in use.
+RGBA as before. The inputs are told the card is composing only once it has opened (not while it is still
+starting, and not once it is refused or lost). An input running when that changes restarts once to pipe what
+the compositor now works on: a live capture at its next picture, a file at the same position.
 Pictures with alpha stay RGBA.
 
 ## Doing less

@@ -550,9 +550,11 @@ pub fn ffmpeg() -> Command {
 ///
 /// - NV12 only while the mixer composes on the graphics card (`on_card`):
 ///   the processor's compositor works on RGBA, so with no card, or a lost
-///   one, inputs started from then on pipe RGBA as before. A source already
-///   running when the card is lost keeps piping NV12 until it restarts, and
-///   is converted on the processor meanwhile.
+///   one, inputs pipe RGBA as before. A source running when the card is
+///   lost (or switched off) restarts once as RGBA: a live capture at its
+///   next picture, a file at the same position. The few pictures piped
+///   as NV12 meanwhile are converted on the processor (`InputRt::latest`),
+///   so the picture is right throughout.
 /// - NV12 when the picture has no alpha. A source that does not fill the
 ///   picture (a 4:3 camera in a 16:9 project) leaves bars, which are
 ///   transparent as in the RGBA chain: the picture carries where it lies
@@ -1392,9 +1394,10 @@ fn run_capture_with(
             }
             tail.picture(clock_ms());
             buf = buf.publish(rt, w, h);
-            // The mixer found the card after this started on RGBA: start
-            // again to pipe NV12, which is no loss of the source.
-            if pipe == Pipe::Rgba && Pipe::live(rt.on_card.load(Ordering::Relaxed), w, h) == Pipe::Nv12 {
+            // The mixer found the card after this started on RGBA, or lost it
+            // after it started on NV12: start again to pipe what the
+            // compositor now works on. The source itself loses a moment only.
+            if pipe != Pipe::live(rt.on_card.load(Ordering::Relaxed), w, h) {
                 switched = true;
                 break;
             }
@@ -1772,6 +1775,82 @@ mod tests {
         wait_for("more pictures", || rt.seq() >= seq + 10);
         assert_eq!(rt.launches.load(Ordering::Relaxed), launches + 1);
         rt.shutdown();
+    }
+
+    /// The card is lost while a capture pipes NV12: it starts again once as
+    /// RGBA, and the picture is the right colour before, during and after.
+    #[test]
+    fn a_capture_on_nv12_goes_back_to_rgba_when_the_card_is_lost() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let rt = InputRt::new(false, true);
+        rt.on_card.store(true, Ordering::Relaxed);
+        let worker = rt.clone();
+        let args = ["-f", "lavfi", "-i", "color=c=0xBF4020:s=640x360:r=30,format=bgr0"];
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        thread::spawn(move || run_capture(&worker, args, 640, 360, 30, None));
+        wait_for("NV12 pictures", || matches!(rt.latest_picture(), Some(InputPicture::Nv12(_))));
+        let launches = rt.launches.load(Ordering::Relaxed);
+        let mid = (180 * 640 + 320) * 4;
+        let right = |f: &Frame| {
+            f.data[mid..mid + 3].iter().zip([0xBF, 0x40, 0x20]).all(|(g, w)| (*g as i32 - w).abs() <= 4)
+        };
+        assert!(right(&rt.latest().unwrap()), "right on NV12");
+        tell_inputs(false, [rt.clone()]);
+        // Whatever is shown while it restarts is the right colour too.
+        for _ in 0..20 {
+            assert!(right(&rt.latest().unwrap()));
+            thread::sleep(Duration::from_millis(20));
+        }
+        wait_for("RGBA after the card is lost", || {
+            matches!(rt.latest_picture(), Some(InputPicture::Rgba(_)))
+        });
+        assert_eq!(rt.launches.load(Ordering::Relaxed), launches + 1, "restarted once");
+        assert!(right(&rt.latest().unwrap()), "right on RGBA");
+        let seq = rt.seq();
+        wait_for("more pictures", || rt.seq() >= seq + 10);
+        assert_eq!(rt.launches.load(Ordering::Relaxed), launches + 1, "and left alone after");
+        rt.shutdown();
+    }
+
+    /// The same for a file: it carries on as RGBA from where it was.
+    #[test]
+    fn a_file_on_nv12_goes_back_to_rgba_when_the_card_is_lost() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("livecraft-lost-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("plain.mp4").to_string_lossy().into_owned();
+        let made = ffmpeg()
+            .args(["-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=20"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        warm_look(&file);
+        let rt = InputRt::new(false, true);
+        rt.on_card.store(true, Ordering::Relaxed);
+        let worker = rt.clone();
+        let spec = playback::Spec::file(file, true, 0, 0, 1.0, false);
+        thread::spawn(move || playback::run_file(&worker, spec, 640, 360, 25, None));
+        wait_for("NV12 pictures", || {
+            rt.seq() >= 10 && matches!(rt.latest_picture(), Some(InputPicture::Nv12(_)))
+        });
+        tell_inputs(false, [rt.clone()]);
+        assert!(rt.latest().is_some(), "a picture all along");
+        wait_for("RGBA after the card is lost", || {
+            matches!(rt.latest_picture(), Some(InputPicture::Rgba(_)))
+        });
+        let at = rt.pos_ms.load(Ordering::Relaxed);
+        assert!(at > 0, "it carried on from where it was, not from the start");
+        let seq = rt.seq();
+        wait_for("more pictures", || rt.seq() >= seq + 10);
+        assert!(rt.pos_ms.load(Ordering::Relaxed) > at, "and plays on");
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A 4:3 picture in a 16:9 output has see-through bars on NV12 as it has
