@@ -818,8 +818,11 @@ pub struct Input {
     pub effects: Vec<Effect>,
     pub layers: Vec<Layer>,
     pub mirror: bool,
-    /// Whether the input's picture is deinterlaced: see `Deinterlace`.
-    pub deinterlace: Deinterlace,
+    /// Whether the input's picture is deinterlaced: see `Deinterlace`. Not
+    /// set until someone chooses, so that a file saved before there was a
+    /// choice (or by a new input) takes what suits its kind, see `deinterlacing`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deinterlace: Option<Deinterlace>,
     /// Index into the project's categories; none shows only under View All.
     pub category: Option<usize>,
     pub compact: bool,
@@ -870,15 +873,23 @@ impl Input {
         );
     }
 
+    /// What the input does about interlacing: what was chosen, or else what
+    /// suits its kind. A camera's pictures carry no flag, so Auto must look at
+    /// every one (see `deinterlace`): about a quarter of a core per 1080
+    /// camera, progressive or not, and every show saved before there was a
+    /// choice would start paying it. A camera is Off until someone turns it
+    /// on; the others cost next to nothing unless flagged, and are Auto.
+    pub fn deinterlacing(&self) -> Deinterlace {
+        self.deinterlace.unwrap_or(if matches!(self.kind, Kind::Camera { .. }) {
+            Deinterlace::Off
+        } else {
+            Deinterlace::Auto
+        })
+    }
+
     pub fn new(id: u64, name: impl Into<String>, kind: Kind) -> Self {
         let live_audio = matches!(kind, Kind::Microphone { .. } | Kind::Tone | Kind::SystemAudio);
         let audio = AudioCfg { follow: !live_audio, ..AudioCfg::default() };
-        // A camera's pictures carry no flag, so Auto must look at every one
-        // (see `deinterlace`): about a quarter of a core per 1080 camera,
-        // progressive or not. A camera starts Off; the others cost nothing
-        // unless flagged.
-        let deinterlace =
-            if matches!(kind, Kind::Camera { .. }) { Deinterlace::Off } else { Deinterlace::Auto };
         Self {
             id,
             name: name.into(),
@@ -890,7 +901,7 @@ impl Input {
             effects: Vec::new(),
             layers: Vec::new(),
             mirror: false,
-            deinterlace,
+            deinterlace: None,
             category: None,
             compact: false,
             go: GoAction::QuickPlay,

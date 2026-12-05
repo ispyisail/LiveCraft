@@ -741,7 +741,7 @@ pub fn start_seeded(
     } else {
         InputRt::new(has_audio, !waits)
     };
-    rt.set_deinterlace(input.deinterlace);
+    rt.set_deinterlace(input.deinterlacing());
     *rt.frame.lock().unwrap() = seed.map(InputPicture::Rgba);
     if let Some(r) = resume {
         if waits {

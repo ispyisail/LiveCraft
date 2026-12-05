@@ -34,27 +34,58 @@ fn older_files_keep_opening() {
     assert_eq!(back.ndi_out, NetOutCfg::default(), "les sorties réseau restent éteintes");
     assert!(!back.omt_out.enabled);
     assert!(
-        back.inputs.iter().all(|i| i.deinterlace == Deinterlace::Auto),
-        "a camera is looked at by default"
+        back.inputs.iter().all(|i| i.deinterlace.is_none()),
+        "a file saved before the setting chose nothing"
     );
+}
+
+/// A camera's pictures carry no flag, so Auto looks at every one of them and
+/// costs about a quarter of a core per 1080 camera. A show saved before there
+/// was a choice must not start paying that: its cameras come up Off, and what
+/// is flagged by the file or the stream itself is Auto as the setting intends.
+#[test]
+fn a_project_saved_before_deinterlacing_opens_with_its_cameras_off() {
+    let old = r#"{"inputs":[
+        {"id":1,"name":"Cam","kind":{"Camera":{"device":"x","ptz_host":""}}},
+        {"id":2,"name":"Net","kind":{"Network":{"url":"srt://x","buffer_ms":0}}},
+        {"id":3,"name":"Clip","kind":{"Video":{"path":"a.mp4","looped":false,"mark_in":0,"mark_out":0,"rate":1.0}}},
+        {"id":4,"name":"Bars","kind":"Bars"}]}"#;
+    let p: Project = serde_json::from_str(old).unwrap();
+    let setting = |n: usize| p.inputs[n].deinterlacing();
+    assert_eq!(setting(0), Deinterlace::Off, "an old camera pays nothing new");
+    assert_eq!(setting(1), Deinterlace::Auto, "the stream says itself if it is interlaced");
+    assert_eq!(setting(2), Deinterlace::Auto, "the file says itself if it is interlaced");
+    // Opening and saving again changes nothing, until someone chooses.
+    let json = serde_json::to_string(&p).unwrap();
+    assert!(!json.contains("deinterlace"), "nothing written for a choice nobody made");
+    let back: Project = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.inputs[0].deinterlacing(), Deinterlace::Off);
+    // A camera someone set to Auto stays Auto.
+    let chosen = r#"{"inputs":[{"id":1,"name":"Cam","kind":{"Camera":{"device":"x","ptz_host":""}},"deinterlace":"Auto"}]}"#;
+    let p: Project = serde_json::from_str(chosen).unwrap();
+    assert_eq!(p.inputs[0].deinterlacing(), Deinterlace::Auto);
 }
 
 #[test]
 fn deinterlacing_is_saved_and_only_sources_that_have_it_offer_it() {
     let json = r#"{"inputs":[{"id":1,"name":"Cam","kind":{"Camera":{"device":"x","ptz_host":""}},"deinterlace":"On"}]}"#;
     let p: Project = serde_json::from_str(json).unwrap();
-    assert_eq!(p.inputs[0].deinterlace, Deinterlace::On);
+    assert_eq!(p.inputs[0].deinterlacing(), Deinterlace::On);
     let back: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
-    assert_eq!(back.inputs[0].deinterlace, Deinterlace::On);
+    assert_eq!(back.inputs[0].deinterlacing(), Deinterlace::On);
     let kind = Kind::Camera { device: "x".into(), ptz_host: String::new(), mode: String::new() };
     let before = Input::new(1, "A", kind);
-    assert_eq!(before.deinterlace, Deinterlace::Off, "a new camera starts Off: Auto costs it a quarter core");
+    assert_eq!(
+        before.deinterlacing(),
+        Deinterlace::Off,
+        "a new camera starts Off: Auto costs it a quarter core"
+    );
     let mut after = before.clone();
-    after.deinterlace = Deinterlace::Auto;
+    after.deinterlace = Some(Deinterlace::Auto);
     // An editor writes it back.
     let mut current = before.clone();
     current.merge_changes(&before, after);
-    assert_eq!(current.deinterlace, Deinterlace::Auto);
+    assert_eq!(current.deinterlacing(), Deinterlace::Auto);
     assert!(before.kind.can_deinterlace());
     for k in [Kind::Bars, Kind::Screen, Kind::Clock, Kind::Ndi { source: String::new() }] {
         assert!(!k.can_deinterlace(), "{k:?}");
