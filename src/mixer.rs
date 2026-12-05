@@ -288,6 +288,13 @@ impl Mixer {
         }
     }
 
+    /// Tells the inputs whether the card is composing right now: only once it
+    /// has opened (not while it is still starting, nor once refused or lost),
+    /// as that is when NV12 pictures are of use. Running inputs follow.
+    fn tell_inputs(&self, rts: impl IntoIterator<Item = Arc<InputRt>>) {
+        crate::sources::composing_on_card(self.gpu.is_some(), rts);
+    }
+
     /// Leaves a card that has been given up, at once: what is still to be
     /// made in this tick is made by the processor, and the next tick says why.
     fn leave_failed_card(&mut self) -> bool {
@@ -855,7 +862,7 @@ impl Engine {
                 *self.compositor.lock().unwrap() = now_using;
             }
             // Decoders started from now on pipe what this compositor works on.
-            crate::sources::composing_on_card(wanted && !m.gpu_refused, rts.values().cloned());
+            m.tell_inputs(rts.values().cloned());
             let c = Ctx { plan: &plan, rts: &rts };
             let t0 = Instant::now();
             // Before composing, so a delay shown on air is of this very tick.
@@ -1295,6 +1302,31 @@ mod gpu_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The inputs pipe NV12 only while the card composes: not while it is
+    /// still starting (wanted, not refused yet, no painter), which
+    /// `wanted && !gpu_refused` would call composing.
+    #[test]
+    fn inputs_are_told_the_card_composes_only_once_it_does() {
+        let rt = InputRt::new(false, true);
+        let mut m = Mixer::default();
+        rt.on_card.store(true, Ordering::Relaxed);
+        // The card is still opening: wanted, not refused, no painter yet.
+        assert!(m.choose_painter(true, || None).is_some_and(|c| matches!(c, Compositor::Starting)));
+        assert!(!m.gpu_refused && m.gpu.is_none());
+        m.tell_inputs([rt.clone()]);
+        assert!(!rt.on_card.load(Ordering::Relaxed), "starting is not composing");
+        // Refused: still not.
+        rt.on_card.store(true, Ordering::Relaxed);
+        m.choose_painter(true, || Some(Err("no card".into())));
+        m.tell_inputs([rt.clone()]);
+        assert!(!rt.on_card.load(Ordering::Relaxed), "refused is not composing");
+        // Switched off, the same.
+        rt.on_card.store(true, Ordering::Relaxed);
+        m.choose_painter(false, || None);
+        m.tell_inputs([rt.clone()]);
+        assert!(!rt.on_card.load(Ordering::Relaxed));
+    }
 
     fn ctx_fixture() -> (Plan, HashMap<u64, Arc<InputRt>>) {
         let mut p = Project::blank();
