@@ -867,6 +867,7 @@ fn start_gap(path: &str, codec: &str) -> Result<Option<f64>, String> {
         w,
         h,
         fps,
+        every: 1,
         kbps: 2000,
         audio_kbps: 128,
         audio: AudioPick::MASTER,

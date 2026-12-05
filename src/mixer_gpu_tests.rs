@@ -929,7 +929,7 @@ fn outputs_of_one_size_ask_for_one_readback() {
             audio_kbps: 64,
             audio: AudioPick::MASTER,
         };
-        Encoder::start_program(spec).unwrap()
+        Encoder::start_program(spec, true).unwrap()
     };
     let list = vec![start("a", 640, 360), start("b", 640, 360), start("c", 320, 180)];
     *engine.recorders.lock().unwrap() = list;

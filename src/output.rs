@@ -1183,7 +1183,7 @@ mod tests {
             audio_kbps: 64,
             audio: AudioPick::MASTER,
         };
-        let enc = Encoder::start_program(spec).unwrap();
+        let enc = Encoder::start_program(spec, true).unwrap();
         assert_eq!(enc.size(), (640, 360));
         assert!(enc.takes_nv12());
         // Only its own size gets through; a project-sized picture does not.
