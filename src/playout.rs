@@ -4,8 +4,13 @@
 //! is counted as it arrives (picture `n` is at `n / fps`, sound frame `m` at
 //! `m / 48000`, both from the same zero) and a play position `P` runs behind
 //! the newest of both by a latency `L`, just above the longest hold-up lately.
-//! The picture shown is the latest at or before `P`; the sound loop keeps the
-//! sound it plays at `P` through `Drift`.
+//! The picture shown is the one nearest `P` that has arrived (the latest at or
+//! before `P + half a frame`); the sound loop keeps the sound it plays at `P`
+//! through `Drift`. Showing the latest at or before `P` instead leaves the
+//! picture older than the sound by a part of a frame, anything from none to a
+//! whole one, fixed for the session, so the sound leads by half a frame on
+//! average; the nearest is within half a frame either way, and level with the
+//! sound on average.
 
 use crate::frame::Frame;
 use crate::sources::AUDIO_RATE;
@@ -370,7 +375,10 @@ impl Playout {
         };
         self.p = Some(p);
         let mut gone = Vec::new();
-        while self.queue.len() > 1 && self.queue[1].0 <= p {
+        // The nearest picture to `P` is the latest at or before a half frame
+        // after it (a picture not yet arrived is never in the queue).
+        let near = p + 0.5 / self.fps;
+        while self.queue.len() > 1 && self.queue[1].0 <= near {
             // Counted out as it goes, or the room loop below still counts it.
             if let Some((_, f)) = self.queue.pop_front() {
                 self.bytes -= f.data.len();
@@ -385,7 +393,7 @@ impl Playout {
             self.dropped += 1;
             self.dead.push(f);
         }
-        if let Some(front) = self.queue.front().filter(|q| q.0 <= p)
+        if let Some(front) = self.queue.front().filter(|q| q.0 <= near)
             && !self.shown.as_ref().is_some_and(|s| Arc::ptr_eq(s, &front.1))
         {
             self.shown = Some(front.1.clone());

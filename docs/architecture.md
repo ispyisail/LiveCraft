@@ -24,8 +24,8 @@ drift apart. Network inputs (`playout.rs`) are the exception to following the se
 pictures and sound are each counted as they arrive (picture n at n / fps, sound frame m at m / 48000)
 and played at a position that runs behind the newest of both by a latency just above the longest
 hold-up lately, so both come out together whatever the sender's muxing. That position and our clock
-are the same `clock::now`; the sound loop steers its drift to it, and the picture shown is the latest
-at or before it. The pictures waiting are capped to the latency held plus half a second of pictures (at most 1 GiB each input); past that the oldest not yet shown are dropped.
+are the same `clock::now`; the sound loop steers its drift to it, and the picture shown is the one
+nearest it (the latest at or before half a frame after it), so picture and sound are within half a frame either way. The pictures waiting are capped to the latency held plus half a second of pictures (at most 1 GiB each input); past that the oldest not yet shown are dropped.
 Sound from a microphone, an NDI or OMT sender or a video call guest
 (heard at the pace of the browser receiving the call) runs on that device's clock, not ours: the sound
 loop learns how fast each one runs and plays it at that speed, keeping what waits near 10 ms, so a fast
