@@ -1059,6 +1059,8 @@ mod timing {
         let begin = Instant::now();
         let tick = Duration::from_millis(20);
         let (mut next, mut blocks) = (begin, 0u64);
+        let pic_tick = Duration::from_millis(40);
+        let mut next_pic = begin;
         let (mut seq, mut bright, mut loud) = (0, false, false);
         let (mut flashes, mut beeps) = (Vec::<f64>::new(), Vec::<f64>::new());
         let mut first_sound = None::<u64>;
@@ -1073,20 +1075,27 @@ mod timing {
             // Pictures are seen as soon as they are published.
             if rt.seq() != seq {
                 seq = rt.seq();
+                if rt.latest().is_some() && first_sound.is_some() {
+                    pictures += 1;
+                    pic_times.push(at);
+                    first_picture.get_or_insert(at);
+                }
+            }
+            // The mixer asks for the picture once a tick: a flash is the first
+            // tick whose picture is white, timed at that tick.
+            if now >= next_pic {
+                let tick_at = (next_pic - begin).as_secs_f64();
+                next_pic += pic_tick;
                 if let Some(f) = rt.latest() {
                     let white = f.data[((f.h / 2) * f.w + f.w / 2) * 4] > 128;
                     if white && !bright {
-                        flashes.push(at);
+                        flashes.push(tick_at);
                     }
                     bright = white;
-                    if first_sound.is_some() {
-                        pictures += 1;
-                        pic_times.push(at);
-                        first_picture.get_or_insert(at);
-                    }
                 }
             }
             if now >= next {
+                let block_at = (next - begin).as_secs_f64();
                 next += tick;
                 let late = now.saturating_duration_since(next - tick).as_secs_f64();
                 blocks += 1;
@@ -1115,11 +1124,13 @@ mod timing {
                         println!("  t {at:.0} s: L {:.3} pictures queued {}", po.latency(), po.queued());
                     }
                 }
-                let loud_now = out.iter().any(|v| v.abs() > 0.1);
-                if loud_now && !loud {
-                    beeps.push(at);
+                // Timed to the sample: the block's time plus where in it the
+                // sound first passes the threshold (two values to a frame).
+                let onset = out.iter().position(|v| v.abs() > 0.1);
+                if let (Some(i), false) = (onset, loud) {
+                    beeps.push(block_at + (i / 2) as f64 / crate::sources::AUDIO_RATE as f64);
                 }
-                loud = loud_now;
+                loud = onset.is_some();
                 let since = first_sound.map_or(0, |b| blocks - b);
                 if since >= 50 * (warm + seconds) && first_sound.is_some() {
                     break;
