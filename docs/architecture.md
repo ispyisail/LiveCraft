@@ -25,7 +25,9 @@ pictures and sound are each counted as they arrive (picture n at n / fps, sound 
 and played at a position that runs behind the newest of both by a latency just above the longest
 hold-up lately, so both come out together whatever the sender's muxing. That position and our clock
 are the same `clock::now`; the sound loop steers its drift to it, and the picture shown is the one
-nearest it (the latest at or before half a frame after it), so picture and sound are within half a frame either way. The pictures waiting are capped to the latency held plus half a second of pictures (at most 1 GiB each input); past that the oldest not yet shown are dropped.
+nearest it (the latest at or before half a frame after it), so picture and sound are within half a
+frame either way. The pictures waiting are capped to the latency held plus half a second of pictures
+(at most 1 GiB each input); past that the oldest not yet shown are dropped.
 Sound from a microphone, an NDI or OMT sender or a video call guest
 (heard at the pace of the browser receiving the call) runs on that device's clock, not ours: the sound
 loop learns how fast each one runs and plays it at that speed, keeping what waits near 10 ms, so a fast
@@ -35,10 +37,8 @@ output frame, not a whole frame more or less in a block, which would add a step 
 a tone keeps its pitch and its shape. The speed moves by a few dozen ppm at a time and is followed up to
 a frame a block (about 0.1 %) for a device; a device further off is cut back to the margin now and then,
 or given it back as a moment of silence. A network stream read by ffmpeg is played by stream time
-instead (`playout.rs`): its pictures and sound are each counted as they arrive and played at the same
-stream time, a little behind the newest of both, whatever lumps they arrive in. The sound loop keeps its
-sound at that play position, and follows the sender's speed up to 3 frames a block (about 0.3 %), as
-senders are further off than devices; sound is cut only where the position skips far ahead. When the
+instead (see above). The sound loop keeps its sound at that play position, and follows the
+sender's speed up to 3 frames a block (about 0.3 %), as senders are further off than devices; sound is cut only where the position skips far ahead. When the
 network or the page holds up an NDI or OMT sender or a guest, its pictures stop, then jump to the
 latest: the sound that comes late is skipped the same way, as much as the silence played meanwhile, so
 the two stay together instead of the sound trailing for a minute; sound lost on the way is not made up

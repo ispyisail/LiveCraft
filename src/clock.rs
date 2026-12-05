@@ -260,8 +260,8 @@ const MEMORY: usize = 10;
 /// forget the old least: a step of 4000 frames in the position was worked off
 /// in 39 s with ten windows and in 31 s with one (at most 3 frames a block
 /// either way), and the lumpy 420 ms test kept the sound within 12.6 ms of the
-/// position with one window against 17.3 ms with ten. Fast enough to follow a device 300 ppm off, slow enough that the
-/// speed changes by a few dozen ppm at a time. A tone keeps its pitch, which a
+/// position with one window against 17.3 ms with ten. Fast enough to follow a
+/// device 300 ppm off, slow enough that the speed changes by a few dozen ppm at a time. A tone keeps its pitch, which a
 /// whole second taken a frame per block off (a thousandth) would not.
 const PULL: f64 = 0.05;
 /// Frames per block of speed change per frame the margin is off.

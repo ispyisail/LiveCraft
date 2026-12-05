@@ -1268,7 +1268,8 @@ mod timing {
     /// network input; returns THD+N (whole, median and worst half second) of the left
     /// channel after `warm` s, over `seconds` s, with how many blocks were
     /// cut or silent. With `stalls` the loop stops for 150 ms every 7 s and then
-    /// catches up with the blocks it owes, as a busy sound loop does. `LIVECRAFT_THD_WAV` names a file to keep the sound in.
+    /// catches up with the blocks it owes, as a busy sound loop does.
+    /// `LIVECRAFT_THD_WAV` names a file to keep the sound in.
     pub fn tone(
         ppm: i64,
         warm: u64,
