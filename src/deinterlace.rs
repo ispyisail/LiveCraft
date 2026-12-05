@@ -354,8 +354,24 @@ mod tests {
         sources::input_filter(W, H, fps, Pipe::Nv12, setting, Some(origin))
     }
 
+    /// ffprobe's word on `file`, with the cache warm first: `decode::look`
+    /// only waits a moment for it, and on a busy PC (the full test run) that
+    /// moment is too short.
+    fn look_of(file: &Path) -> decode::Look {
+        let file = file.to_str().unwrap();
+        decode::ask_ahead(vec![file.to_string()]);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Some(look) = decode::look(file) {
+                return look;
+            }
+            assert!(std::time::Instant::now() < until, "ffprobe never said what {file} holds");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     fn file_origin(path: &Path) -> Origin {
-        let look = decode::look(path.to_str().unwrap()).expect("ffprobe says what the file holds");
+        let look = look_of(path);
         Origin::File { order: Some(look.order), fps: look.fps }
     }
 
@@ -440,7 +456,7 @@ mod tests {
             "ffv1",
             clip.to_str().unwrap(),
         ]);
-        let look = decode::look(clip.to_str().unwrap()).expect("ffprobe says what the file holds");
+        let look = look_of(&clip);
         assert!(!look.opaque, "the clip has alpha, so it is piped as RGBA");
         // Many codecs do not say the order: Auto then adds bwdif, which must keep the alpha.
         let origin = Origin::File { order: None, fps: look.fps };
