@@ -502,7 +502,7 @@ fn the_settings_show_and_switch_what_composes_the_picture() {
     }
     h.run_steps(2);
     assert!(h.query_by_label_contains("Sur le processeur : choisi dans les réglages").is_some());
-    assert!(h.query_by_label_contains("seule la carte graphique les fait plus petites").is_some());
+    assert!(h.query_by_label_contains("réduits par le processeur, ce qui lui coûte du temps").is_some());
     let seq = engine.program_seq.load(Ordering::Acquire);
     click(&mut h, "Coupe");
     let deadline = Instant::now() + LIMIT;

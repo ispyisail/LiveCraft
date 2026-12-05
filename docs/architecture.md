@@ -59,7 +59,7 @@ finished. Streams stop at once.
 | `plugins.rs`, `clap.rs` | CLAP plug-ins: finding, running and saving them. Their own thread starts, saves and shows them; the sound thread only runs blocks, without waiting on a lock. Tests build `fixtures/clap-test-gain` |
 | `output.rs`, `outputs.rs` | One encoder, and starting and stopping them |
 | `hwenc.rs` | The graphics card's H.264 encoders: which one works here, found by a test encode, and falling back to libx264 |
-| `outsize.rs` | Each output's own size and frame rate: whole divisions of the rate, and the processor's scaling when the card does not |
+| `outsize.rs` | Each output's own size and frame rate: whole divisions of the rate, and the processor's scaling, used for the outputs the card does not scale: SRT, a recording per input and editing-profile recordings |
 | `netvideo.rs`, `ndi.rs`, `omt.rs` | NDI and OMT in and out; runtimes loaded on first use, never shipped |
 | `replay.rs`, `extras.rs` | Instant replay, scripts, data sources, PTZ |
 | `scripting.rs` | Rhai scripts: the desk's functions in a Rhai engine with limits (sizes, and the work allowed between two sleeps), stopped at any step, and the editor's check, kept by the code's hash |
