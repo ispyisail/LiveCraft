@@ -627,6 +627,10 @@ mod tests {
     #[test]
     fn a_recording_whose_encoder_will_not_open_leaves_no_empty_file_and_says_why() {
         use crate::output::{Encoder, Spec, Target};
+        if crate::ffmpeg::located().is_none() {
+            eprintln!("ignoré : FFmpeg est introuvable");
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("livecraft-failed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("failed.mp4");
