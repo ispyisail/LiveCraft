@@ -1418,6 +1418,7 @@ mod tests {
             w,
             h,
             fps,
+            every: 1,
             kbps: 1000,
             audio_kbps: 64,
             audio: AudioPick::MASTER,
