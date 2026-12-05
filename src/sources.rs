@@ -117,6 +117,11 @@ const MATRIX_UNKNOWN: u8 = 0;
 const MATRIX_BT709: u8 = 1;
 const MATRIX_BT601: u8 = 2;
 
+/// `InputRt::deinterlace`, as the `Deinterlace` setting is kept in an atomic.
+const DEINTERLACE_AUTO: u8 = 0;
+const DEINTERLACE_ON: u8 = 1;
+const DEINTERLACE_OFF: u8 = 2;
+
 /// An input's latest picture, as its source made it. A decoder's ffmpeg pipes
 /// NV12 (see `Pipe`), which the mixer turns into RGBA where it is drawn:
 /// on the card, or once per picture on the processor. Everything else is RGBA.
@@ -251,7 +256,7 @@ impl InputRt {
             matrix: AtomicU8::new(MATRIX_UNKNOWN),
             source_size: AtomicU64::new(0),
             on_card: AtomicBool::new(ON_CARD.load(Ordering::Relaxed)),
-            deinterlace: AtomicU8::new(0),
+            deinterlace: AtomicU8::new(DEINTERLACE_AUTO),
             converted: Mutex::new(None),
             seq: AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -325,9 +330,9 @@ impl InputRt {
 
     pub(crate) fn set_deinterlace(&self, d: Deinterlace) {
         let n = match d {
-            Deinterlace::Auto => 0,
-            Deinterlace::On => 1,
-            Deinterlace::Off => 2,
+            Deinterlace::Auto => DEINTERLACE_AUTO,
+            Deinterlace::On => DEINTERLACE_ON,
+            Deinterlace::Off => DEINTERLACE_OFF,
         };
         self.deinterlace.store(n, Ordering::Relaxed);
     }
@@ -335,8 +340,8 @@ impl InputRt {
     /// What the input's setting was when its source started.
     pub(crate) fn deinterlace(&self) -> Deinterlace {
         match self.deinterlace.load(Ordering::Relaxed) {
-            1 => Deinterlace::On,
-            2 => Deinterlace::Off,
+            DEINTERLACE_ON => Deinterlace::On,
+            DEINTERLACE_OFF => Deinterlace::Off,
             _ => Deinterlace::Auto,
         }
     }
