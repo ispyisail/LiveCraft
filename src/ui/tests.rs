@@ -1771,3 +1771,58 @@ fn a_camera_mode_is_picked_from_the_list_and_saved() {
     }
     end(h);
 }
+
+/// The Deinterlace choice of a camera, with real clicks: it shows what the
+/// camera starts with (Off), a click on another choice is saved with the input
+/// and reaches the source, which restarts on it; a source with no decoder of
+/// its own has no such choice.
+#[test]
+fn the_deinterlace_choice_is_picked_saved_and_reaches_the_source() {
+    let mut p = small_project();
+    p.inputs.push(Input::new(
+        100,
+        "Caméra",
+        Kind::Camera {
+            device: "Caméra d'essai pour le désentrelacement".into(),
+            ptz_host: String::new(),
+            mode: String::new(),
+        },
+    ));
+    let mut h = desk(p);
+    h.state_mut().editing = Some(100);
+    h.run_steps(3);
+    let setting =
+        |h: &Harness<'static, App>| project(h).inputs.iter().find(|i| i.id == 100).unwrap().deinterlace;
+    assert_eq!(setting(&h), None, "nothing chosen yet");
+    let picker = h
+        .get_all_by_role(egui::accesskit::Role::ComboBox)
+        .find(|c| c.value().as_deref() == Some("Désactivé"));
+    picker.expect("the deinterlace picker, showing that a camera starts Off").click();
+    h.run_steps(3);
+    h.get_by_label("Auto").click();
+    h.run_steps(3);
+    assert_eq!(setting(&h), Some(Deinterlace::Auto));
+
+    // The source restarts on the choice, and reads it as it starts.
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        wait(&mut h, 20);
+        if h.state().engine.rt(100).is_some_and(|rt| rt.deinterlace() == Deinterlace::Auto) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the source never took the choice");
+    }
+    end(h);
+
+    // A test pattern has no decoder of its own to deinterlace with.
+    let mut h = desk(small_project());
+    let bars =
+        project(&h).inputs.iter().find(|i| i.kind == Kind::Bars).map(|i| i.id).expect("bars in the sample");
+    h.state_mut().editing = Some(bars);
+    h.run_steps(3);
+    assert!(
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).all(|c| c.value().as_deref() != Some("Auto")),
+        "no deinterlace picker on a source that cannot use it"
+    );
+    end(h);
+}
