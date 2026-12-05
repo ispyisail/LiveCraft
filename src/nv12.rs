@@ -475,7 +475,7 @@ mod tests {
             c
         };
         if ffmpeg(&["-version"]).output().is_err() {
-            eprintln!("test sauté : pas de ffmpeg");
+            eprintln!("ignoré : pas de ffmpeg");
             return;
         }
         let dir = std::env::temp_dir().join(format!("livecraft-sd-{}", std::process::id()));

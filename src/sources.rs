@@ -1634,7 +1634,7 @@ mod tests {
     fn have_ffmpeg() -> bool {
         let found = ffmpeg().arg("-version").stdout(Stdio::null()).status().is_ok_and(|s| s.success());
         if !found {
-            eprintln!("test sauté : pas de ffmpeg");
+            eprintln!("ignoré : pas de ffmpeg");
         }
         found
     }
@@ -1729,11 +1729,17 @@ mod tests {
             let want = {
                 // What the same colour is as RGBA, from the RGBA chain.
                 let rt = InputRt::new(false, true);
+                // Not left to the global, which another test's mixer may have set.
+                rt.on_card.store(false, Ordering::Relaxed);
                 let worker = rt.clone();
                 let args = ["-f", "lavfi", "-i", &format!("color=c={colour}:s=1280x720:r=30,format=bgr0")];
                 let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
                 thread::spawn(move || run_capture(&worker, args, 640, 360, 30, None));
                 wait_for("pictures from the RGBA chain", || rt.seq() >= 3);
+                assert!(
+                    matches!(rt.latest_picture(), Some(InputPicture::Rgba(_))),
+                    "{colour}: the reference is the RGBA chain"
+                );
                 let f = rt.latest().unwrap();
                 rt.shutdown();
                 f.data[mid..mid + 3].to_vec()
