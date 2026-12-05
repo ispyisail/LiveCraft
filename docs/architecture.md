@@ -102,10 +102,10 @@ Pictures with alpha stay RGBA.
 - A LUT is reduced to fit the processor's fast memory and applied without branches.
 - On the graphics card, pictures and the buffers bringing them back are reused the same way.
 - Decoded pictures reach the card as NV12, a third of RGBA's bytes, and ffmpeg skips its conversion to RGBA.
-- Files heavier than 1080p60 and network streams are decoded by the graphics card (D3D11). Smaller
-  files stay in software, where they start and seek half a second sooner. A card that fails to open,
-  ends a file early or goes quiet on a stream hands over to software, which carries on from the same
-  place.
+- Files heavier than 1080p60, or of 20 Mbit/s and more, and network streams are decoded by the
+  graphics card (D3D11). Smaller files stay in software, where they start and seek half a second
+  sooner. A card that fails to open, ends a file early or goes quiet on a stream hands over to
+  software, which carries on from the same place.
 
 ## Rules worth keeping
 

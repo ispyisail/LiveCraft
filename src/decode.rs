@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn ffprobe_tells_a_heavy_file_from_a_light_one() {
         if crate::ffmpeg::located().is_none() {
-            eprintln!("skipped: no ffmpeg");
+            eprintln!("ignoré : FFmpeg est introuvable");
             return;
         }
         let dir = std::env::temp_dir().join(format!("livecraft-bitrate-{}", std::process::id()));

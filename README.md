@@ -61,8 +61,9 @@ audio routing and the state you left them in. Your file is never changed; you sa
 
 What nobody is watching costs next to nothing. Cards are drawn at card size, pages off air slow down
 on their own, and all web inputs share a single browser. The picture is composed on the graphics card
-(DirectX 12 or Vulkan) with the CPU as a fallback, and files heavier than 1080p60 and network streams
-are decoded by the graphics card, with software taking over by itself if the card fails.
+(DirectX 12 or Vulkan) with the CPU as a fallback, and files heavier than 1080p60, or of 20 Mbit/s
+and more, and network streams are decoded by the graphics card, with software taking over by itself
+if the card fails.
 
 ### 🔌 Scriptable from the start
 
